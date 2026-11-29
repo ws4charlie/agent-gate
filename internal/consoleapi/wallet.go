@@ -8,6 +8,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -322,9 +323,20 @@ func (w *walletReader) view(s walletSnap, stale bool) walletView {
 		GasWei: s.Wei.String(), GasETH: ether(s.Wei), AsOf: s.AsOf, Stale: stale, Low: low}
 }
 
-// handleWallet is Gate's own wallet on chain. Every tenant reads the same
-// wallet: it is Gate's, not an account's.
+// seesWallet says whether the tenant is one of the platform's own
+// (Config.WalletTenants), the only ones that see Gate's wallet.
+func (s *Server) seesWallet(p Principal) bool {
+	return p.Tenant != "" && slices.Contains(s.cfg.WalletTenants, p.Tenant)
+}
+
+// handleWallet is Gate's own wallet on chain, for the platform's tenants
+// only. Any other tenant gets the unknown-route 404, so it cannot tell
+// whether a wallet exists.
 func (s *Server) handleWallet(w http.ResponseWriter, r *http.Request, p Principal) {
+	if !s.seesWallet(p) {
+		notFound(w)
+		return
+	}
 	if s.wallet == nil {
 		writeErr(w, http.StatusServiceUnavailable, "not_configured", "this console API was started without Gate's wallet settings")
 		return
@@ -340,10 +352,10 @@ func (s *Server) handleWallet(w http.ResponseWriter, r *http.Request, p Principa
 }
 
 // walletAlert is the overview's low_balance alert for Gate's wallet, from
-// the same cached read GET /wallet serves; nil when it is not low, or not
-// configured, or never read.
-func (s *Server) walletAlert(ctx context.Context) *alert {
-	if s.wallet == nil {
+// the same cached read GET /wallet serves; nil when it is not low, not
+// configured, never read, or the tenant does not see the wallet.
+func (s *Server) walletAlert(ctx context.Context, p Principal) *alert {
+	if s.wallet == nil || !s.seesWallet(p) {
 		return nil
 	}
 	snap, stale, err := s.wallet.get(ctx)

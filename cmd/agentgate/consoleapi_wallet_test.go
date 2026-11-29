@@ -49,3 +49,17 @@ func TestConsoleAPIWalletConfig(t *testing.T) {
 		t.Errorf("bad address: %v", err)
 	}
 }
+
+func TestConsoleAPIWalletTenants(t *testing.T) {
+	for raw, want := range map[string]string{"": "", "  ": "", "acme": "acme", " acme , platform ": "acme,platform"} {
+		got, err := walletTenants(raw)
+		if err != nil || strings.Join(got, ",") != want {
+			t.Errorf("%q: %v %v, want %q", raw, got, err, want)
+		}
+	}
+	for raw, why := range map[string]string{"acme,": "empty", ",acme": "empty", "acme, ,b": "empty", "acme,acme": "twice", "acme, acme": "twice"} {
+		if _, err := walletTenants(raw); err == nil || !strings.Contains(err.Error(), why) {
+			t.Errorf("%q: %v, want %q", raw, err, why)
+		}
+	}
+}

@@ -432,7 +432,7 @@ func TestWalletEndpointAndOverviewAlert(t *testing.T) {
 func TestWalletUnavailableAndNotConfigured(t *testing.T) {
 	r := newRig(t)
 	r.rpc.set(func(s *rpcStub) { s.fail = true })
-	tok := r.idp.token("globex", "viewer")
+	tok := r.idp.token("acme", "viewer")
 	code, body := r.get("/console/v1/wallet", tok)
 	if e := decode[apiError](t, body); code != 503 || e.Error != "chain_unavailable" {
 		t.Fatalf("nothing cached: HTTP %d %s", code, body)
@@ -445,5 +445,51 @@ func TestWalletUnavailableAndNotConfigured(t *testing.T) {
 	code, body = r.get("/console/v1/wallet", tok)
 	if e := decode[apiError](t, body); code != 503 || e.Error != "not_configured" {
 		t.Fatalf("not configured: HTTP %d %s", code, body)
+	}
+}
+
+// Only the platform's tenants (WalletTenants) see Gate's wallet: any other
+// tenant gets the unknown-route 404 and no alert, even when it is low; an
+// empty list hides it from everyone.
+func TestWalletOnlyForPlatformTenants(t *testing.T) {
+	r := newRig(t)
+	r.rpc.set(func(s *rpcStub) { s.usdc = big.NewInt(1) }) // low for everyone who may see it
+	_, unknown := r.get("/console/v1/no-such-route", r.idp.token("globex", "admin"))
+	sees := func(tenant string) (int, string, bool) {
+		t.Helper()
+		tok := r.idp.token(tenant, "admin")
+		code, body := r.get("/console/v1/wallet", tok)
+		_, ov := r.get("/console/v1/overview", tok)
+		return code, body, strings.Contains(ov, "Gate wallet")
+	}
+	if code, body, alert := sees("acme"); code != 200 || !alert {
+		t.Fatalf("listed tenant: HTTP %d, alert %v: %s", code, alert, body)
+	}
+	for _, role := range []string{"admin", "operator", "approver", "viewer"} {
+		code, body := r.get("/console/v1/wallet", r.idp.token("globex", role))
+		if code != 404 || body != unknown {
+			t.Errorf("unlisted tenant as %s: HTTP %d %q, want the unknown-route 404 %q", role, code, body, unknown)
+		}
+	}
+	if _, _, alert := sees("globex"); alert {
+		t.Errorf("unlisted tenant: the overview shows Gate's wallet")
+	}
+	r.s.cfg.WalletTenants = nil
+	for _, tenant := range []string{"acme", "globex"} {
+		if code, body, alert := sees(tenant); code != 404 || body != unknown || alert {
+			t.Errorf("empty list, %s: HTTP %d, alert %v: %s", tenant, code, alert, body)
+		}
+	}
+}
+
+func TestWalletTenantsMustBeKnown(t *testing.T) {
+	ver := &Verifier{}
+	for _, list := range [][]string{{"initech"}, {"acme", "acme"}} {
+		if _, err := New(Config{Verifier: ver, Tenants: testTenants, WalletTenants: list}, nil, nil); err == nil {
+			t.Errorf("WalletTenants %v accepted", list)
+		}
+	}
+	if _, err := New(Config{Verifier: ver, Tenants: testTenants, WalletTenants: []string{"acme", "globex"}}, nil, nil); err != nil {
+		t.Error(err)
 	}
 }

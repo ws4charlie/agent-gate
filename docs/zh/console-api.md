@@ -22,7 +22,7 @@ Console API 是产品控制台（allowra-console）读取数据的接口。它�
 - `payments`：两个通道上的所有付款，最新的在前，分页返回，带 Gate 的决定和 QuorumVault 的答复。
 - `policies`：一个 agent 或一个账户当前生效的限额和白名单。
 - `vault/status`：Gate 自己记录的、经 QuorumVault 签名的情况。不调用任何 Vault 接口。
-- `wallet`：Gate 自己的钱包（QuorumVault MPC 热分片 1）在链上有多少：USDC 和 gas。见下文。
+- `wallet`：Gate 自己的钱包（QuorumVault MPC 热分片 1）在链上有多少：USDC 和 gas。只对平台自己的租户开放，见下文。
 
 每页最多 200 行，时间范围最多 92 天。
 
@@ -52,7 +52,7 @@ Operator 或 Admin 可以停用和恢复 agent、改名，以及替换它的策�
 
 总览用同一次读取给 “Gate wallet” 发 `low_balance` 告警：USDC 低于 1 美元（`AG_CONSOLE_API_WALLET_MIN_USD`），或 gas 低于 `AG_CONSOLE_API_WALLET_MIN_GAS_ETH`（默认关闭：Gate 只签付款授权，gas 由卖方的 facilitator 付）。
 
-钱包是 Gate 的，不属于某个客户，所以每个租户看到的是同一个。设置 `AG_CONSOLE_API_WALLET_NETWORK`（anvil 或 base-sepolia）、`AG_VAULT_WALLET_ADDRESS` 和 `AG_RPC_URL`，在 anvil 上再设代币地址 `AG_CONSOLE_API_WALLET_USDC`。RPC URL 从不写进日志。在 Helm 里打开 `consoleApi.wallet.enabled`。
+只有平台自己的租户能看到钱包和它的告警，名单在 `AG_CONSOLE_API_WALLET_TENANTS` 里（Helm：`consoleApi.wallet.tenants`）；默认为空，设置之前谁都看不到。这个钱包替所有客户付款，它的余额和地址会暴露所有客户花了多少、付给了谁。其他租户得到 404，和访问不存在的路由一样，因此无法知道钱包是否存在。设置 `AG_CONSOLE_API_WALLET_NETWORK`（anvil 或 base-sepolia）、`AG_VAULT_WALLET_ADDRESS` 和 `AG_RPC_URL`，在 anvil 上再设代币地址 `AG_CONSOLE_API_WALLET_USDC`。RPC URL 从不写进日志。在 Helm 里打开 `consoleApi.wallet.enabled`。
 
 ## 运行
 

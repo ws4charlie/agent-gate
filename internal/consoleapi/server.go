@@ -41,7 +41,12 @@ type Config struct {
 	// Wallet is Gate's own wallet, read from the chain (GET /wallet and the
 	// overview's low_balance alert); nil: /wallet answers 503 not_configured.
 	Wallet *WalletConfig
-	Log    *slog.Logger
+	// WalletTenants are the tenants that see Gate's wallet (GET /wallet and
+	// its overview alert): the platform's own, never a customer. Gate's
+	// pooled wallet is the operator's float; its balance and address show
+	// every tenant's spend and payees. Empty: no tenant sees it.
+	WalletTenants []string
+	Log           *slog.Logger
 }
 
 type Server struct {
@@ -104,6 +109,13 @@ func New(cfg Config, pool, wpool *pgxpool.Pool) (*Server, error) {
 	}
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
+	}
+	seen := map[string]bool{}
+	for _, t := range cfg.WalletTenants {
+		if _, ok := cfg.Tenants[t]; !ok || seen[t] {
+			return nil, errors.New("console-api: wallet tenant " + t + " is not in the tenants file, or is listed twice")
+		}
+		seen[t] = true
 	}
 	s := &Server{cfg: cfg, pool: pool, wpool: wpool, now: time.Now}
 	if cfg.Wallet != nil {
@@ -184,9 +196,7 @@ func (s *Server) Handler() http.Handler {
 	for _, e := range s.endpoints() {
 		mux.Handle(e.Method+" "+e.Path, s.authed(e.min, onlyQuery(e.Query, e.h)))
 	}
-	mux.HandleFunc("/console/", func(w http.ResponseWriter, r *http.Request) {
-		writeErr(w, http.StatusNotFound, "not_found", "no such endpoint")
-	})
+	mux.HandleFunc("/console/", func(w http.ResponseWriter, r *http.Request) { notFound(w) })
 	return s.cors(securityHeaders(mux))
 }
 
@@ -284,6 +294,12 @@ func (s *Server) authed(min Role, h func(http.ResponseWriter, *http.Request, Pri
 		}
 		h(w, r.WithContext(withPrincipal(r.Context(), p)), p)
 	})
+}
+
+// notFound is the answer for a route that does not exist, and for one a
+// tenant may not know exists (GET /wallet outside WalletTenants).
+func notFound(w http.ResponseWriter) {
+	writeErr(w, http.StatusNotFound, "not_found", "no such endpoint")
 }
 
 // writeAction names a write by its route, for the refusal log line.

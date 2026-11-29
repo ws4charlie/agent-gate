@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -39,7 +40,28 @@ const (
 	EnvConsoleAPIWalletTTL     = "AG_CONSOLE_API_WALLET_TTL"         // Go duration; default 30s
 	EnvConsoleAPIWalletMinUSD  = "AG_CONSOLE_API_WALLET_MIN_USD"     // alert below; default 1; 0: off
 	EnvConsoleAPIWalletMinGas  = "AG_CONSOLE_API_WALLET_MIN_GAS_ETH" // alert below; empty or 0: off
+	EnvConsoleAPIWalletTenants = "AG_CONSOLE_API_WALLET_TENANTS"     // tenant ids that see the wallet; empty: none
 )
+
+// walletTenants parses the comma-separated tenant ids that see Gate's
+// wallet: each trimmed, none empty, none twice. Empty: no tenant.
+func walletTenants(raw string) ([]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var out []string
+	for _, t := range strings.Split(raw, ",") {
+		t = strings.TrimSpace(t)
+		if t == "" {
+			return nil, fmt.Errorf("console-api: %s: an empty tenant id in %q", EnvConsoleAPIWalletTenants, raw)
+		}
+		if slices.Contains(out, t) {
+			return nil, fmt.Errorf("console-api: %s: tenant %s is listed twice", EnvConsoleAPIWalletTenants, t)
+		}
+		out = append(out, t)
+	}
+	return out, nil
+}
 
 // walletConfig reads Gate's wallet settings; nil when the network is empty.
 func walletConfig(network, usdc, ttl, minUSD, minGas string) (*consoleapi.WalletConfig, error) {
@@ -118,6 +140,7 @@ func consoleAPICmd(ctx context.Context, args []string, stdout io.Writer) error {
 	walletTTL := c.fs.String("wallet-ttl", os.Getenv(EnvConsoleAPIWalletTTL), "how long a wallet read is cached (default $"+EnvConsoleAPIWalletTTL+", 30s)")
 	walletMinUSD := c.fs.String("wallet-min-usd", os.Getenv(EnvConsoleAPIWalletMinUSD), "low_balance alert when the wallet's USDC is below this (default $"+EnvConsoleAPIWalletMinUSD+", 1; 0: off)")
 	walletMinGas := c.fs.String("wallet-min-gas-eth", os.Getenv(EnvConsoleAPIWalletMinGas), "low_balance alert when the wallet's gas is below this many ETH (default $"+EnvConsoleAPIWalletMinGas+"; empty: off)")
+	walletTen := c.fs.String("wallet-tenants", os.Getenv(EnvConsoleAPIWalletTenants), "tenant ids that see Gate's wallet, comma-separated: the platform's own (default $"+EnvConsoleAPIWalletTenants+"; empty: none)")
 	readOnly := c.fs.Bool("read-only", envBool(EnvConsoleAPIReadOnly), "serve reads only: no write endpoints, no read-write database session (default $"+EnvConsoleAPIReadOnly+")")
 	logFormat := c.fs.String("log-format", envOr("AG_LOG_FORMAT", "text"), "log format on stderr: text or json")
 	if err := c.fs.Parse(args); err != nil {
@@ -148,6 +171,10 @@ func consoleAPICmd(ctx context.Context, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
+	wten, err := walletTenants(*walletTen)
+	if err != nil {
+		return err
+	}
 	dbURL := os.Getenv("DATABASE_URL")
 	if dbURL == "" {
 		return errors.New("console-api: DATABASE_URL is required")
@@ -167,7 +194,7 @@ func consoleAPICmd(ctx context.Context, args []string, stdout io.Writer) error {
 		defer wpool.Close()
 	}
 	srv, err := consoleapi.New(consoleapi.Config{Verifier: ver, RoleClaim: *roleClaim, TenantClaim: *tenantClaim,
-		Tenants: tenants, Origins: csv(*origins), LowBalance: low, Log: log, Wallet: wallet,
+		Tenants: tenants, Origins: csv(*origins), LowBalance: low, Log: log, Wallet: wallet, WalletTenants: wten,
 		// Gate's own Vault settings, if this process has them: only whether
 		// the signer is configured and the client certificate's expiry.
 		VaultConfigured: os.Getenv(vaultsign.EnvURL) != "", VaultCertFile: os.Getenv(vaultsign.EnvCert)}, pool, wpool)

@@ -155,6 +155,9 @@ consoleApi:
   # with networkPolicy.enabled it gets networkPolicy.egress.chainRpc.
   wallet:
     enabled: false
+    # Tenant ids (keys of tenants) that see it: the platform's own, never a
+    # customer. Others get 404. Empty: no tenant sees it.
+    tenants: []                # AG_CONSOLE_API_WALLET_TENANTS
     usdc: ""                   # anvil: the USDC token address; default paidtool.token. base-sepolia: Circle's, leave empty
     ttl: ""                    # AG_CONSOLE_API_WALLET_TTL, default 30s
     minUSD: ""                 # AG_CONSOLE_API_WALLET_MIN_USD, default 1; "0": no USDC alert

@@ -49,7 +49,7 @@ func TestConsoleWalletOnAnvil(t *testing.T) {
 	is := newTestIssuer(t)
 	api := startConsoleAPI(t, dbURL(pool), is.url, map[string][]string{"acme": {"acme-a1"}},
 		"AG_CONSOLE_API_WALLET_NETWORK=anvil", "AG_CONSOLE_API_WALLET_USDC="+token.Hex(),
-		"AG_VAULT_WALLET_ADDRESS="+wallet.Hex(), "AG_RPC_URL="+node.URL)
+		"AG_VAULT_WALLET_ADDRESS="+wallet.Hex(), "AG_RPC_URL="+node.URL, "AG_CONSOLE_API_WALLET_TENANTS=acme")
 	tok := is.token(t, "acme", "viewer")
 	get := func(path string) (int, []byte) {
 		t.Helper()

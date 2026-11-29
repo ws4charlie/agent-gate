@@ -128,6 +128,16 @@ On sim the gateway signs with a throw-away key; there is no other signer. */}}
 {{- if and $usdc (not (regexMatch "^0x[0-9a-fA-F]{40}$" $usdc)) -}}
 {{- fail "consoleApi.wallet.usdc must be a 0x address" -}}
 {{- end -}}
+{{- $seen := dict -}}
+{{- range .Values.consoleApi.wallet.tenants -}}
+{{- if not (hasKey $.Values.consoleApi.tenants .) -}}
+{{- fail (printf "consoleApi.wallet.tenants: %q is not a key of consoleApi.tenants" .) -}}
+{{- end -}}
+{{- if hasKey $seen . -}}
+{{- fail (printf "consoleApi.wallet.tenants: %q is listed twice" .) -}}
+{{- end -}}
+{{- $_ := set $seen . true -}}
+{{- end -}}
 {{- if and (eq .Values.payments.network "anvil") (not (or $usdc .Values.paidtool.token)) -}}
 {{- fail "consoleApi.wallet.usdc (or paidtool.token) is required with consoleApi.wallet.enabled on anvil: the USDC token address" -}}
 {{- end -}}

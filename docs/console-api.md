@@ -22,7 +22,7 @@ Another claim names the user's tenant, and a small file maps each tenant to the 
 - `payments`: every payment on both rails, newest first, a page at a time, with Gate's decision and QuorumVault's answer.
 - `policies`: the limits and allowlists in force for one agent or one account.
 - `vault/status`: what Gate itself recorded about signing through QuorumVault. It calls no Vault endpoint.
-- `wallet`: what Gate's own wallet (QuorumVault MPC hot shard 1) holds on chain: its USDC and its gas. See below.
+- `wallet`: what Gate's own wallet (QuorumVault MPC hot shard 1) holds on chain: its USDC and its gas. Only for the platform's own tenants; see below.
 
 Pages hold at most 200 rows and cover at most 92 days.
 
@@ -52,7 +52,7 @@ An allow keeps the hold, and the agent's replay with the same `Idempotency-Key` 
 
 The overview raises a `low_balance` alert for "Gate wallet" from the same read: when USDC is below $1 (`AG_CONSOLE_API_WALLET_MIN_USD`), or gas is below `AG_CONSOLE_API_WALLET_MIN_GAS_ETH` (off unless set: Gate signs payment authorizations, and the seller's facilitator pays the gas).
 
-The wallet is Gate's, not a customer's, so every tenant sees the same one. Set `AG_CONSOLE_API_WALLET_NETWORK` (anvil or base-sepolia), `AG_VAULT_WALLET_ADDRESS` and `AG_RPC_URL`, and on anvil the token address `AG_CONSOLE_API_WALLET_USDC`. The RPC URL is never logged. In Helm, set `consoleApi.wallet.enabled`.
+Only the platform's own tenants see the wallet and its alert, listed in `AG_CONSOLE_API_WALLET_TENANTS` (Helm: `consoleApi.wallet.tenants`); the list is empty by default, so no one sees it until set. The wallet pays for every customer, so its balance and its address show what all of them spend and whom they pay. Any other tenant gets 404, the same answer as for an unknown route, and so cannot tell whether a wallet exists. Set `AG_CONSOLE_API_WALLET_NETWORK` (anvil or base-sepolia), `AG_VAULT_WALLET_ADDRESS` and `AG_RPC_URL`, and on anvil the token address `AG_CONSOLE_API_WALLET_USDC`. The RPC URL is never logged. In Helm, set `consoleApi.wallet.enabled`.
 
 ## Running it
 

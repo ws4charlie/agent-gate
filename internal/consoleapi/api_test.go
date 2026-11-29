@@ -88,7 +88,7 @@ func newRig(t *testing.T) *rig {
 	wcfg := testWalletConfig(stub.url())
 	s, err := New(Config{Verifier: ver, Tenants: testTenants, Origins: []string{"https://console.example.com"},
 		LowBalance: money.Nanos(5e9), VaultConfigured: true, VaultCertFile: writeCert(t, 10*24*time.Hour),
-		Wallet: &wcfg, Log: slog.New(slog.NewTextHandler(logBuf, nil))}, ro, rw)
+		Wallet: &wcfg, WalletTenants: []string{"acme"}, Log: slog.New(slog.NewTextHandler(logBuf, nil))}, ro, rw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -234,7 +234,9 @@ func endpointCases(own, other string) []struct {
 		{"/console/v1/policies?account=" + a1[other], 404},
 		{"/console/v1/policies?agent=" + other + "-bot", 404},
 		{"/console/v1/vault/status", 200},
-		{"/console/v1/wallet", 200},
+		// Gate's wallet: acme is the platform tenant (WalletTenants); globex
+		// gets the unknown-route 404.
+		{"/console/v1/wallet", map[string]int{"acme": 200, "globex": 404}[own]},
 		{"/console/v1/approvals", 200},
 		{"/console/v1/approvals?status=waiting", 200},
 		{"/console/v1/approvals/" + own + "-appr-1", 200},
