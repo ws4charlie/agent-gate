@@ -178,7 +178,21 @@ func (n *Node) NewChain(ctx context.Context) (*EthChain, error) {
 	if err := n.SetBalance(ctx, crypto.PubkeyToAddress(key.PublicKey), hundred); err != nil {
 		return nil, fmt.Errorf("anvil: fund facilitator: %w", err)
 	}
-	return &EthChain{Client: n.Client, Facilitator: key, ReceiptTimeout: 30 * time.Second}, nil
+	return &EthChain{Client: n.Client, Facilitator: key, ReceiptTimeout: 30 * time.Second, BeforeSend: n.mineNow}, nil
+}
+
+// mineNow mines a block at the node's current time before a settlement is
+// simulated. anvil mines only when a transaction arrives, so after an idle
+// spell its newest block is old, and the simulation (eth_call on that block)
+// would refuse an authorization whose validAfter is later than it ("not yet
+// valid"), though the transaction itself, mined at the node's time, is
+// valid. Real chains make blocks every few seconds; the simulated chain does
+// the same thing with syncClock. A failure here leaves the simulation to
+// report what it finds.
+func (n *Node) mineNow() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = n.RPC.CallContext(ctx, nil, "evm_mine")
 }
 
 // DeployMockUSDC deploys the mock token (EIP-712 domain "USDC" / "2", the real
