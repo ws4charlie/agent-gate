@@ -51,7 +51,7 @@ func TestVaultSignerFromEnv(t *testing.T) {
 		network  string
 		reported uint64
 		want     string
-	}{{"anvil", 31337, "eip155:31337"}, {"anvil", 84532, "eip155:84532"}, {"base-sepolia", 0, "eip155:84532"}} {
+	}{{"anvil", 31337, "eip155:31337"}, {"base-sepolia", 0, "eip155:84532"}} {
 		pay, err := loadPayments(PaymentsFile{Network: c.network, MaxTxUSD: "0.25"}, c.reported)
 		if err != nil {
 			t.Fatalf("%s: %v", c.network, err)

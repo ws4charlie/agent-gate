@@ -30,9 +30,8 @@ const (
 	NetworkBaseSepolia = "eip155:84532"
 
 	// AnvilChainID is the local anvil node's own private chain id, so nothing
-	// signed on it is valid on Base Sepolia. While QuorumVault moves its anvil
-	// lane over, an anvil node at BaseSepoliaChainID is still accepted (see
-	// AnvilChainIDs).
+	// signed on it is valid on Base Sepolia. It is the only id an anvil node
+	// may have (AnvilChainIDs).
 	AnvilChainID = 31337
 
 	// USDC on Base Sepolia. Source: Circle, "USDC Contract Addresses",

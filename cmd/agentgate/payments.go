@@ -309,9 +309,9 @@ func chainReader(ctx context.Context, f PaymentsFile) (x402.AuthReader, uint64, 
 // chainIDFor is the chain id a network signs on, and so the 402's network,
 // the EIP-712 domain and the Gate credential's chain. sim and base-sepolia
 // are fixed (1337, 84532). anvil is a private local chain: its id is the one
-// the node reports (reported, from anvilChainID), and it must be 31337 or,
-// while QuorumVault moves its anvil lane, 84532. reported is 0 when no node
-// was asked; for base-sepolia anything else but 84532 is refused.
+// the node reports (reported, from anvilChainID), and it must be 31337.
+// reported is 0 when no node was asked; for base-sepolia anything else but
+// 84532 is refused.
 func chainIDFor(network string, reported uint64) (uint64, error) {
 	switch network {
 	case "sim":
@@ -412,7 +412,7 @@ func paidtoolCmd(ctx context.Context, args []string, stdout io.Writer) error {
 			}
 		}
 	case x402.NetworkAnvil:
-		// A local anvil node (chain id 31337, or 84532 during the move), $AG_RPC_URL or
+		// A local anvil node (chain id 31337), $AG_RPC_URL or
 		// http://127.0.0.1:8545. The guard in DialAnvil refuses anything that is not
 		// anvil, or has another chain id, before a single mint.
 		node, err := x402.DialAnvil(ctx, envOr("AG_RPC_URL", x402.DefaultAnvilURL))

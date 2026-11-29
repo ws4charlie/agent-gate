@@ -13,7 +13,7 @@ import (
 
 // "No Vault, nothing moves on-chain": a local-key signer can be built for the
 // simulated chain and for nothing else. Every chain id the gateway knows
-// (anvil runs with Base Sepolia's 84532) and the common real ones are refused.
+// (anvil's 31337, Base Sepolia's 84532) and the common real ones are refused.
 func TestLocalKeySignsOnlyOnSim(t *testing.T) {
 	key, err := crypto.GenerateKey() // run-time key, never stored
 	if err != nil {
