@@ -91,14 +91,12 @@ spec:
             {{- if eq .Values.payments.network "anvil" }}
             - {name: AG_CONSOLE_API_WALLET_USDC, value: {{ $w.usdc | default .Values.paidtool.token | quote }}}
             {{- end }}
-            {{- with $w.ttl }}
-            - {name: AG_CONSOLE_API_WALLET_TTL, value: {{ . | quote }}}
+            {{- /* Rendered whenever set: `with` would drop the number 0, and minUSD: 0 means "no alert". */}}
+            {{- range $k, $env := dict "ttl" "AG_CONSOLE_API_WALLET_TTL" "minUSD" "AG_CONSOLE_API_WALLET_MIN_USD" "minGasETH" "AG_CONSOLE_API_WALLET_MIN_GAS_ETH" }}
+            {{- $v := index $w $k }}
+            {{- if and (not (kindIs "invalid" $v)) (ne (toString $v) "") }}
+            - {name: {{ $env }}, value: {{ toString $v | quote }}}
             {{- end }}
-            {{- with $w.minUSD }}
-            - {name: AG_CONSOLE_API_WALLET_MIN_USD, value: {{ . | quote }}}
-            {{- end }}
-            {{- with $w.minGasETH }}
-            - {name: AG_CONSOLE_API_WALLET_MIN_GAS_ETH, value: {{ . | quote }}}
             {{- end }}
             {{- with $w.tenants }}
             - {name: AG_CONSOLE_API_WALLET_TENANTS, value: {{ join "," . | quote }}}

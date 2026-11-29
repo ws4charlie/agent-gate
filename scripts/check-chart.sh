@@ -117,6 +117,17 @@ must_fail vault "networkPolicy.egress.chainRpc is required" --set consoleApi.wal
 must_fail vault "needs payments.enabled on anvil or base-sepolia" --set consoleApi.wallet.enabled=true,payments.enabled=false
 must_fail vault "is not a key of consoleApi.tenants" --set consoleApi.wallet.enabled=true,paidtool.token=0x00000000000000000000000000000000000000aa,'consoleApi.wallet.tenants={initech}'
 must_fail vault "is listed twice" --set consoleApi.wallet.enabled=true,paidtool.token=0x00000000000000000000000000000000000000aa,'consoleApi.wallet.tenants={acme,acme}'
+# minUSD 0 (a number) turns the alert off: it must reach the binary, not fall back to its $1 default.
+for flag in --set --set-string; do # the number 0 and the string "0"
+  helm template t "$chart" -f "$chart/ci/vault-values.yaml" --set consoleApi.wallet.enabled=true,paidtool.token=0x00000000000000000000000000000000000000aa "$flag" consoleApi.wallet.minUSD=0 |
+    grep -qF 'AG_CONSOLE_API_WALLET_MIN_USD, value: "0"}' || bad "consoleApi.wallet.minUSD=0 ($flag) does not render AG_CONSOLE_API_WALLET_MIN_USD=0"
+done
+helm template t "$chart" -f "$chart/ci/vault-values.yaml" --set consoleApi.wallet.enabled=true,paidtool.token=0x00000000000000000000000000000000000000aa,consoleApi.wallet.minGasETH=0,consoleApi.wallet.ttl=10s > "$tmp/wallet0.yaml"
+grep -qF 'AG_CONSOLE_API_WALLET_MIN_GAS_ETH, value: "0"}' "$tmp/wallet0.yaml" || bad "consoleApi.wallet.minGasETH=0 is not rendered"
+grep -qF 'AG_CONSOLE_API_WALLET_TTL, value: "10s"}' "$tmp/wallet0.yaml" || bad "consoleApi.wallet.ttl is not rendered"
+# Left empty (the default), none of the three is set: the binary's defaults apply.
+helm template t "$chart" -f "$chart/ci/vault-values.yaml" --set consoleApi.wallet.enabled=true,paidtool.token=0x00000000000000000000000000000000000000aa |
+  grep -qE 'AG_CONSOLE_API_WALLET_(TTL|MIN_USD|MIN_GAS_ETH)' && bad "empty consoleApi.wallet ttl/minUSD/minGasETH are rendered"
 # Without tenants the wallet is on but no tenant sees it: no AG_CONSOLE_API_WALLET_TENANTS.
 helm template t "$chart" -f "$chart/ci/vault-values.yaml" --set consoleApi.wallet.enabled=true,paidtool.token=0x00000000000000000000000000000000000000aa |
   grep -q AG_CONSOLE_API_WALLET_TENANTS && bad "consoleApi.wallet.tenants empty still sets AG_CONSOLE_API_WALLET_TENANTS"

@@ -302,9 +302,16 @@ func TestWalletNeverLogsTheRPCURL(t *testing.T) {
 	if strings.Contains(out, "sekret") || strings.Contains(out, host) {
 		t.Errorf("the log holds the RPC URL or its host %s: %s", host, out)
 	}
-	for _, raw := range []string{"https://rpc.example/v2/sekret", "https://rpc.example/?apikey=sekret", "https://sekret.rpc.example:8443/x"} {
+	for _, raw := range []string{"https://rpc.example/v2/sekret", "https://rpc.example/?apikey=sekret", "https://sekret.rpc.example:8443/x",
+		"https://sekretuser:sekretkey@rpc.example/", "https://sekretuser@rpc.example/"} {
 		u, _ := url.Parse(raw)
-		msg := `Post "` + raw + `": dial tcp ` + u.Hostname() + `:8443: refused`
+		// Messages that name the URL, and its parts on their own (a redacted
+		// URL still names the user; some errors quote the key alone).
+		msg := `Post "` + raw + `": dial tcp ` + u.Hostname() + `:8443: refused; url ` + u.Redacted()
+		if u.User != nil {
+			pw, _ := u.User.Password()
+			msg += "; user " + u.User.Username() + " key " + pw
+		}
 		if got := scrubURL(errors.New(msg), raw); strings.Contains(got, "sekret") {
 			t.Errorf("scrubURL left the key: %s", got)
 		}
@@ -437,8 +444,20 @@ func TestWalletUnavailableAndNotConfigured(t *testing.T) {
 	if e := decode[apiError](t, body); code != 503 || e.Error != "chain_unavailable" {
 		t.Fatalf("nothing cached: HTTP %d %s", code, body)
 	}
-	if code, body := r.get("/console/v1/overview", tok); code != 200 || strings.Contains(body, "Gate wallet") {
-		t.Fatalf("overview with no wallet read: HTTP %d %s", code, body)
+	// The overview must not look healthy while the balance is unknown; an
+	// unlisted tenant still sees nothing of the wallet.
+	_, body = r.get("/console/v1/overview", tok)
+	var unreadable []alert
+	for _, a := range decode[overviewView](t, body).Alerts {
+		if a.Subject == "Gate wallet" {
+			unreadable = append(unreadable, a)
+		}
+	}
+	if len(unreadable) != 1 || unreadable[0].Kind != "low_balance" || unreadable[0].Detail != "balance unreadable" {
+		t.Fatalf("overview with no wallet read: %+v", unreadable)
+	}
+	if _, body := r.get("/console/v1/overview", r.idp.token("globex", "viewer")); strings.Contains(body, "Gate wallet") {
+		t.Fatalf("unlisted tenant sees the unreadable alert: %s", body)
 	}
 
 	r.s.wallet = nil

@@ -152,6 +152,16 @@ func scrubURL(err error, raw string) string {
 			if u.RawQuery != "" {
 				msg = strings.ReplaceAll(msg, u.RawQuery, "[redacted]")
 			}
+			if u.User != nil { // user:key@host: the key, and the name too
+				if pw, ok := u.User.Password(); ok && pw != "" {
+					msg = strings.ReplaceAll(msg, pw, "[redacted]")
+				}
+				for _, s := range []string{u.User.String(), u.User.Username()} {
+					if s != "" {
+						msg = strings.ReplaceAll(msg, s, "[redacted]")
+					}
+				}
+			}
 			// A dial error names host:port; some providers put an account
 			// name in the host. Nothing of the URL is logged.
 			for _, h := range []string{u.Host, u.Hostname()} {
@@ -353,14 +363,16 @@ func (s *Server) handleWallet(w http.ResponseWriter, r *http.Request, p Principa
 
 // walletAlert is the overview's low_balance alert for Gate's wallet, from
 // the same cached read GET /wallet serves; nil when it is not low, not
-// configured, never read, or the tenant does not see the wallet.
+// configured, or the tenant does not see the wallet. With no read cached
+// (GET /wallet answers 503) the alert says the balance is unreadable: an
+// overview must not look healthy while the balance is unknown.
 func (s *Server) walletAlert(ctx context.Context, p Principal) *alert {
 	if s.wallet == nil || !s.seesWallet(p) {
 		return nil
 	}
 	snap, stale, err := s.wallet.get(ctx)
 	if err != nil {
-		return nil
+		return &alert{Kind: "low_balance", Level: "warn", Subject: "Gate wallet", Detail: "balance unreadable"}
 	}
 	low := s.wallet.lowReasons(snap)
 	if len(low) == 0 {

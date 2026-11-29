@@ -50,9 +50,9 @@ Operator 或 Admin 可以停用和恢复 agent、改名，以及替换它的策�
 
 `GET /console/v1/wallet` 直接从链上读取 Gate 付款用的钱包，不经过 Vault：地址、链（CAIP-2）、USDC 余额和原生币（gas）余额。一次读取保留 30 秒，这段时间里所有请求共用它，所以开很多个控制台也只对节点发一次请求。读取失败时，显示上一次成功的值，带 `stale: true` 和读取时间；如果从来没有读成功过，返回 503 `chain_unavailable`。节点报告的链和配置的不一样，也算读取失败。
 
-总览用同一次读取给 “Gate wallet” 发 `low_balance` 告警：USDC 低于 1 美元（`AG_CONSOLE_API_WALLET_MIN_USD`），或 gas 低于 `AG_CONSOLE_API_WALLET_MIN_GAS_ETH`（默认关闭：Gate 只签付款授权，gas 由卖方的 facilitator 付）。
+总览用同一次读取给 “Gate wallet” 发 `low_balance` 告警（在一次都没读成功时，告警内容是 “balance unreadable”）：USDC 低于 1 美元（`AG_CONSOLE_API_WALLET_MIN_USD`），或 gas 低于 `AG_CONSOLE_API_WALLET_MIN_GAS_ETH`（默认关闭：Gate 只签付款授权，gas 由卖方的 facilitator 付）。
 
-只有平台自己的租户能看到钱包和它的告警，名单在 `AG_CONSOLE_API_WALLET_TENANTS` 里（Helm：`consoleApi.wallet.tenants`）；默认为空，设置之前谁都看不到。这个钱包替所有客户付款，它的余额和地址会暴露所有客户花了多少、付给了谁。其他租户得到 404，和访问不存在的路由一样，因此无法知道钱包是否存在。设置 `AG_CONSOLE_API_WALLET_NETWORK`（anvil 或 base-sepolia）、`AG_VAULT_WALLET_ADDRESS` 和 `AG_RPC_URL`，在 anvil 上再设代币地址 `AG_CONSOLE_API_WALLET_USDC`。RPC URL 从不写进日志。在 Helm 里打开 `consoleApi.wallet.enabled`。
+只有平台自己的租户能看到钱包和它的告警，名单在 `AG_CONSOLE_API_WALLET_TENANTS` 里（Helm：`consoleApi.wallet.tenants`）；默认为空，设置之前谁都看不到。这个钱包替所有客户付款，它的余额和地址会暴露所有客户花了多少、付给了谁。其他租户得到 404，和访问不存在的路由一样，因此无法知道钱包是否存在。设置 `AG_CONSOLE_API_WALLET_NETWORK`（anvil 或 base-sepolia）、`AG_VAULT_WALLET_ADDRESS` 和 `AG_RPC_URL`，在 anvil 上再设代币地址 `AG_CONSOLE_API_WALLET_USDC`。RPC URL 从不写进日志。已知限制：超过约 92 亿 USDC 的余额放不进 API 的金额类型，这样的读取按失败处理。在 Helm 里打开 `consoleApi.wallet.enabled`。
 
 ## 运行
 

@@ -357,7 +357,10 @@ paths:
         alert. Any other tenant gets 404 not_found, the same answer as an
         unknown route. When a read fails the last good value is served with
         `stale: true` and `as_of` the time of that read. The overview's
-        low_balance alert with subject "Gate wallet" comes from the same read.
+        low_balance alert with subject "Gate wallet" comes from the same read;
+        while no read has worked its detail is "balance unreadable". A balance
+        above the int64 nanodollar range (about 9.2 billion USDC) counts as a
+        failed read (a known limit).
       responses:
         "200":
           description: The wallet.
