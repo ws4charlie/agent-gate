@@ -9,6 +9,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -297,11 +298,14 @@ func TestWalletNeverLogsTheRPCURL(t *testing.T) {
 	if !strings.Contains(out, "wallet read failed") {
 		t.Fatalf("nothing logged: %s", out)
 	}
-	if strings.Contains(out, "sekret") || strings.Contains(out, stub.srv.URL) {
-		t.Errorf("the log holds the RPC URL: %s", out)
+	host := strings.TrimPrefix(stub.srv.URL, "http://")
+	if strings.Contains(out, "sekret") || strings.Contains(out, host) {
+		t.Errorf("the log holds the RPC URL or its host %s: %s", host, out)
 	}
-	for _, raw := range []string{"https://rpc.example/v2/sekret", "https://rpc.example/?apikey=sekret"} {
-		if got := scrubURL(errors.New(`Post "`+raw+`": dial tcp: refused`), raw); strings.Contains(got, "sekret") {
+	for _, raw := range []string{"https://rpc.example/v2/sekret", "https://rpc.example/?apikey=sekret", "https://sekret.rpc.example:8443/x"} {
+		u, _ := url.Parse(raw)
+		msg := `Post "` + raw + `": dial tcp ` + u.Hostname() + `:8443: refused`
+		if got := scrubURL(errors.New(msg), raw); strings.Contains(got, "sekret") {
 			t.Errorf("scrubURL left the key: %s", got)
 		}
 	}

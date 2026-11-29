@@ -151,6 +151,13 @@ func scrubURL(err error, raw string) string {
 			if u.RawQuery != "" {
 				msg = strings.ReplaceAll(msg, u.RawQuery, "[redacted]")
 			}
+			// A dial error names host:port; some providers put an account
+			// name in the host. Nothing of the URL is logged.
+			for _, h := range []string{u.Host, u.Hostname()} {
+				if h != "" {
+					msg = strings.ReplaceAll(msg, h, "[rpc host]")
+				}
+			}
 		}
 	}
 	return msg
