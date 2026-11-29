@@ -690,7 +690,7 @@ components:
         used_at: {type: [string, "null"], format: date-time}
     Payment:
       type: object
-      required: [id, rail, at, account_id, agent_id, agent_name, tool, status, outcome, amount, charged, payee, decision, rule, reason, vault_outcome, vault_code, tx_hash, bank_ref]
+      required: [id, rail, at, account_id, agent_id, agent_name, tool, status, outcome, amount, charged, payee, decision, rule, reason, vault_outcome, vault_code, tx_hash, bank_ref, network]
       properties:
         id: {type: string}
         rail: {type: string, enum: [x402, bank]}
@@ -711,6 +711,12 @@ components:
         vault_code: {type: string, description: Vault's refusal code.}
         tx_hash: {type: string}
         bank_ref: {type: string}
+        network:
+          type: [string, "null"]
+          description: >-
+            x402: the CAIP-2 chain the payment was signed for (eip155:<chain id>), from the authorization recorded on its hold; use it to
+            pick the explorer for tx_hash. null on the bank rail, when nothing was signed, and for a payment recorded before the chain was
+            stored. Never derived from the token address (Circle's USDC has one address on several chains).
     Count:
       type: object
       required: [key, count, last]

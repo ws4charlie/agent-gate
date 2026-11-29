@@ -111,7 +111,7 @@ var ErrAlreadySigned = errors.New("wallet: this authorization was already signed
 func (p *Pending) claim() bool { return p.signed.CompareAndSwap(false, true) }
 
 // Ref is the opaque string to store on the hold before signing.
-func (p *Pending) Ref() string { return x402.NewAuthRef(p.auth, p.dom.Contract).Encode() }
+func (p *Pending) Ref() string { return x402.NewAuthRef(p.auth, p.dom).Encode() }
 
 // Prepare checks the request against what policy approved (payee, amount,
 // network) and builds the authorization, with the nonce derived from the hold
