@@ -303,7 +303,7 @@ func TestWalletNeverLogsTheRPCURL(t *testing.T) {
 		t.Errorf("the log holds the RPC URL or its host %s: %s", host, out)
 	}
 	for _, raw := range []string{"https://rpc.example/v2/sekret", "https://rpc.example/?apikey=sekret", "https://sekret.rpc.example:8443/x",
-		"https://sekretuser:sekretkey@rpc.example/", "https://sekretuser@rpc.example/"} {
+		"https://sekretuser:sekretkey@rpc.example.com/", "https://sekretuser@rpc.example.com/"} {
 		u, _ := url.Parse(raw)
 		// Messages that name the URL, and its parts on their own (a redacted
 		// URL still names the user; some errors quote the key alone).
