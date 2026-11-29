@@ -181,7 +181,7 @@ func serve(ctx context.Context, args []string, stdout io.Writer) error {
 	srv := &server.Server{Pool: pool, Ledger: led, Audit: audit.NewStore(pool), Providers: pc, Prices: prices,
 		Keys: config.ProviderKey, Tracer: tracer, Log: log, MaxHold: cfg.MaxHoldNanos,
 		DefaultMaxTokens: cfg.DefaultMaxTokens, StoreBodies: *storeBodies,
-		Agents: agentStore, Approvals: &approval.Queue{Store: approval.NewStore(pool), Ledger: led}}
+		Agents: agentStore, Approvals: &approval.Queue{Store: approval.NewStore(pool), Ledger: led, Log: log}}
 
 	if *registryEnforce {
 		srv.RegistryEnforce = true

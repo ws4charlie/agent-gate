@@ -261,6 +261,78 @@ paths:
         "415": {$ref: "#/components/responses/BadRequest"}
         "428": {$ref: "#/components/responses/PreconditionRequired"}
         "503": {$ref: "#/components/responses/ReadOnly"}
+  /console/v1/approvals:
+    get:
+      operationId: listApprovals
+      summary: >-
+        Gate requests waiting for a person because they are above an approval threshold, newest first, 50 a page.
+        waiting is exactly what overview.open_approvals counts.
+      parameters:
+        - {name: status, in: query, description: "waiting (default): still waiting and not past its expiry. decided: everything else.", schema: {type: string, enum: [waiting, decided]}}
+        - {name: cursor, in: query, description: next_cursor from the previous page., schema: {type: string}}
+      responses:
+        "200":
+          description: One page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [approvals, next_cursor]
+                properties:
+                  approvals:
+                    type: array
+                    items: {$ref: "#/components/schemas/Approval"}
+                  next_cursor: {type: [string, "null"]}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+  /console/v1/approvals/{id}:
+    get:
+      operationId: getApproval
+      summary: One approval of the caller's tenant.
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+      responses:
+        "200":
+          description: The approval.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Approval"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+  /console/v1/approvals/{id}/allow:
+    post:
+      operationId: allowApproval
+      summary: >-
+        Allow a waiting request (Approver role only; Admin does not imply it). The hold stays and the agent's replay with the same
+        Idempotency-Key runs once; every other policy rule still applies to it. No If-Match: waiting to decided happens once.
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+      requestBody: {$ref: "#/components/requestBodies/DecisionNote"}
+      responses:
+        "200": {$ref: "#/components/responses/ApprovalDecided"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/DecisionForbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/AlreadyDecided"}
+        "503": {$ref: "#/components/responses/ReadOnly"}
+  /console/v1/approvals/{id}/deny:
+    post:
+      operationId: denyApproval
+      summary: Deny a waiting request (Approver role only). Its hold is released and nothing is paid.
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+      requestBody: {$ref: "#/components/requestBodies/DecisionNote"}
+      responses:
+        "200": {$ref: "#/components/responses/ApprovalDecided"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/DecisionForbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/AlreadyDecided"}
+        "503": {$ref: "#/components/responses/ReadOnly"}
   /console/v1/vault/status:
     get:
       operationId: getVaultStatus
@@ -274,6 +346,17 @@ paths:
         "401": {$ref: "#/components/responses/Unauthorized"}
         "403": {$ref: "#/components/responses/Forbidden"}
 components:
+  requestBodies:
+    DecisionNote:
+      required: false
+      description: An optional note, kept in the decision's console_audit row. No body, or an empty one, is the same as {}.
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            properties:
+              note: {type: string, maxLength: 280}
   parameters:
     IfMatch:
       name: If-Match
@@ -293,6 +376,29 @@ components:
       scheme: bearer
       bearerFormat: JWT
   responses:
+    ApprovalDecided:
+      description: Decided. The approval as it is now. The decision's request id is in X-Request-Id.
+      headers:
+        X-Request-Id: {schema: {type: string}}
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Approval"}
+    AlreadyDecided:
+      description: The approval is no longer waiting (decided before, or past its expiry); current holds it now.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error, message]
+            properties:
+              error: {type: string, enum: [already_decided]}
+              message: {type: string}
+              current: {$ref: "#/components/schemas/Approval"}
+    DecisionForbidden:
+      description: "forbidden: the Approver role is missing (Admin does not imply it). self_approval: the caller caused the request. unknown_tenant: as everywhere."
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
     AccountPolicyRead:
       description: The account's policy as it is now; its version is also the ETag. A write's request id is in X-Request-Id.
       headers:
@@ -555,6 +661,33 @@ components:
         tools: {type: array, maxItems: 128, items: {type: string, maxLength: 128}}
         payees: {type: array, maxItems: 256, items: {type: string, maxLength: 128}}
         assets: {$ref: "#/components/schemas/Assets"}
+    Approval:
+      type: object
+      description: >-
+        One request waiting for, or decided by, a person. subject, payee and reason come from the agent's request and the paid
+        tool's answer, so they are agent-influenced text: render them as plain text only, never as HTML or Markdown, and never
+        follow a link in them.
+      required: [id, created_at, expires_at, agent_id, agent_name, account_id, rail, subject, amount, payee, network, asset, reason,
+        threshold, status, decided_by, decided_at, used_at]
+      properties:
+        id: {type: string}
+        created_at: {type: string, format: date-time}
+        expires_at: {type: string, format: date-time}
+        agent_id: {type: string}
+        agent_name: {type: string}
+        account_id: {type: string}
+        rail: {type: string, enum: [x402, bank, model, tool]}
+        subject: {type: string, description: The tool or model the request names. Agent-influenced; render as text only.}
+        amount: {$ref: "#/components/schemas/USD"}
+        payee: {type: string, description: Agent-influenced; render as text only.}
+        network: {type: string, description: "CAIP-2 chain of a payment; empty when not recorded."}
+        asset: {type: string, description: "CAIP-19 asset of a payment; empty on the bank rail or when not recorded."}
+        reason: {type: string, description: Why it needs a person, as the policy engine said it. It may quote request fields; render as text only.}
+        threshold: {oneOf: [{$ref: "#/components/schemas/USD"}, {type: "null"}], description: The approval threshold that was hit (the stricter of the agent's and its account's); null when not recorded.}
+        status: {type: string, enum: [waiting, allowed, used, denied, expired], description: "allowed: the replay has not run yet. used: it ran."}
+        decided_by: {type: string, description: "console:<sub> for a console decision; the CLI's --by value for a CLI one."}
+        decided_at: {type: [string, "null"], format: date-time}
+        used_at: {type: [string, "null"], format: date-time}
     Payment:
       type: object
       required: [id, rail, at, account_id, agent_id, agent_name, tool, status, outcome, amount, charged, payee, decision, rule, reason, vault_outcome, vault_code, tx_hash, bank_ref]

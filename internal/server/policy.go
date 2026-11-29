@@ -369,7 +369,9 @@ func (c *call) queueApproval(h ledger.Hold, req policy.Request, idem, fp string,
 	if err == nil {
 		a, _, err = c.s.Approvals.Create(c.ctx, approval.Approval{AgentID: c.agent.ID, AccountID: c.agent.AccountID, IdemKey: idem,
 			RequestID: c.ev.RequestID, Kind: string(req.Kind), Subject: subject, Payee: req.Payee, Amount: req.Amount, TaskID: req.TaskID,
-			Fingerprint: fp, HoldID: h.ID}, c.s.ApprovalTTL)
+			Fingerprint: fp, HoldID: h.ID, Network: req.Network, Asset: req.Asset, Reason: d.Reason,
+			// the threshold the snapshot held: the stricter of the agent's and its account's
+			Threshold: policy.EffectiveApproval(c.snap.Scope, c.snap.Account)}, c.s.ApprovalTTL)
 	}
 	if err != nil {
 		c.s.Log.Error("approval create", "request_id", c.ev.RequestID, "err", err)

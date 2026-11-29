@@ -21,6 +21,8 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/ws4charlie/agent-gate/internal/agents"
+	"github.com/ws4charlie/agent-gate/internal/approval"
+	"github.com/ws4charlie/agent-gate/internal/ledger"
 	"github.com/ws4charlie/agent-gate/internal/policy"
 )
 
@@ -183,7 +185,11 @@ func (s *Server) inWriteTx(ctx context.Context, fn func(tx pgx.Tx) error) error 
 	if err := fn(tx); err != nil {
 		return err
 	}
-	return tx.Commit(ctx)
+	err = tx.Commit(ctx)
+	if err == nil && s.afterCommit != nil {
+		err = s.afterCommit() // tests: a commit that went through but reported an error
+	}
+	return err
 }
 
 // decodeScope reads a stored scope (policy.DecodeScope) and logs one warning
@@ -198,6 +204,13 @@ func (s *Server) decodeScope(agentID string, b []byte) (policy.Scope, error) {
 			"agent_id", agentID, "limits", strings.Join(legacy, ","))
 	}
 	return sc, nil
+}
+
+// approvalQueue is Gate's approval queue on the write pool: decisions run in
+// the write transaction (AllowTx, DenyTx), and AfterDecision releases a hold
+// after the commit, as the CLI does.
+func (s *Server) approvalQueue() *approval.Queue {
+	return &approval.Queue{Store: approval.NewStore(s.wpool), Ledger: ledger.New(s.wpool), Log: s.cfg.Log}
 }
 
 // logRefusedWrite records a write that was not made: one line at Info with

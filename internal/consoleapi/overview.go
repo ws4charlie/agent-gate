@@ -101,7 +101,7 @@ func (s *Server) overview(ctx context.Context, accts []string) (*overviewView, e
 			(SELECT COUNT(*) FROM audit_events WHERE account_id = ANY($1) AND kind = 'payment' AND provider = 'x402'
 				AND status NOT LIKE 'reconciled_%' AND at >= $2),
 			(SELECT COUNT(*) FROM bank_payments WHERE account_id = ANY($1) AND created_at >= $2),
-			(SELECT COUNT(*) FROM approvals WHERE account_id = ANY($1) AND status = 'pending' AND expires_at > $3)`,
+			(SELECT COUNT(*) FROM approvals ap WHERE ap.account_id = ANY($1) AND `+waitingSQL("ap", "$3")+`)`,
 		accts, day, now).Scan(&x402, &bank, &ov.OpenApprovals); err != nil {
 		return nil, err
 	}
