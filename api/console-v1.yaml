@@ -11,6 +11,14 @@ info:
     may see: every response holds only those accounts' rows. A token with no
     tenant, or one this API does not serve, gets 403.
 
+    Writes (kill, resume, rename, set an agent's policy) need Operator or
+    Admin, and act only on the caller's tenant (another tenant's agent is 404).
+    Each write needs If-Match with the agent's current `version` (also its
+    ETag): without it 428, with an old one 409 and the current state. Kill
+    also accepts `If-Match: *`. Every write that succeeds, even one that
+    changes nothing, appends one audit record (who, tenant, action, target,
+    before and after, request id; the request id is in X-Request-Id).
+
     Money is `{nanos, usd}`: exact nanodollars and a display string.
     Times are RFC 3339, UTC. The routes here and the server's routes are kept
     equal by a test (internal/consoleapi/spec_test.go).
@@ -76,6 +84,62 @@ paths:
         "401": {$ref: "#/components/responses/Unauthorized"}
         "403": {$ref: "#/components/responses/Forbidden"}
         "404": {$ref: "#/components/responses/NotFound"}
+    patch:
+      operationId: renameAgent
+      summary: Rename an agent. Its key, id, policy and history stay.
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+        - {$ref: "#/components/parameters/IfMatch"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name]
+              properties:
+                name: {type: string, pattern: "^[A-Za-z0-9._-]{1,64}$"}
+      responses:
+        "200": {$ref: "#/components/responses/AgentWritten"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/VersionConflict"}
+        "415": {$ref: "#/components/responses/BadRequest"}
+        "428": {$ref: "#/components/responses/PreconditionRequired"}
+        "503": {$ref: "#/components/responses/ReadOnly"}
+  /console/v1/agents/{id}/kill:
+    post:
+      operationId: killAgent
+      summary: Kill an agent. Its next request is refused, on every rail; calls in flight are cancelled. Killing a killed agent changes nothing.
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+        - {$ref: "#/components/parameters/IfMatchOrStar"}
+      responses:
+        "200": {$ref: "#/components/responses/AgentWritten"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/VersionConflict"}
+        "428": {$ref: "#/components/responses/PreconditionRequired"}
+        "503": {$ref: "#/components/responses/ReadOnly"}
+  /console/v1/agents/{id}/resume:
+    post:
+      operationId: resumeAgent
+      summary: Resume a killed agent. Resuming an active agent changes nothing.
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+        - {$ref: "#/components/parameters/IfMatch"}
+      responses:
+        "200": {$ref: "#/components/responses/AgentWritten"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/VersionConflict"}
+        "428": {$ref: "#/components/responses/PreconditionRequired"}
+        "503": {$ref: "#/components/responses/ReadOnly"}
   /console/v1/payments:
     get:
       operationId: listPayments
@@ -132,6 +196,28 @@ paths:
         "401": {$ref: "#/components/responses/Unauthorized"}
         "403": {$ref: "#/components/responses/Forbidden"}
         "404": {$ref: "#/components/responses/NotFound"}
+  /console/v1/policies/agents/{id}:
+    put:
+      operationId: setAgentPolicy
+      summary: Replace an agent's policy (budgets, limits, allowlists). The agent's next request is judged by it.
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+        - {$ref: "#/components/parameters/IfMatch"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/PolicyEdit"}
+      responses:
+        "200": {$ref: "#/components/responses/AgentWritten"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/VersionConflict"}
+        "415": {$ref: "#/components/responses/BadRequest"}
+        "428": {$ref: "#/components/responses/PreconditionRequired"}
+        "503": {$ref: "#/components/responses/ReadOnly"}
   /console/v1/vault/status:
     get:
       operationId: getVaultStatus
@@ -145,12 +231,54 @@ paths:
         "401": {$ref: "#/components/responses/Unauthorized"}
         "403": {$ref: "#/components/responses/Forbidden"}
 components:
+  parameters:
+    IfMatch:
+      name: If-Match
+      in: header
+      required: true
+      description: The agent's current version (its ETag, from a read). Without it 428; an old one 409.
+      schema: {type: string}
+    IfMatchOrStar:
+      name: If-Match
+      in: header
+      required: true
+      description: The agent's current version, or * (kill only, so an emergency stop never fails on a stale page).
+      schema: {type: string}
   securitySchemes:
     bearer:
       type: http
       scheme: bearer
       bearerFormat: JWT
   responses:
+    AgentWritten:
+      description: Done. The agent as it is now; its new version is also the ETag. The write's request id is in X-Request-Id.
+      headers:
+        ETag: {schema: {type: string}}
+        X-Request-Id: {schema: {type: string}}
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Agent"}
+    VersionConflict:
+      description: The agent changed since the version in If-Match (or another agent has the name). With version_conflict, current holds its state now.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error, message]
+            properties:
+              error: {type: string, enum: [version_conflict, name_taken]}
+              message: {type: string}
+              current: {$ref: "#/components/schemas/Agent"}
+    PreconditionRequired:
+      description: No If-Match (or * where only a version is accepted).
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    ReadOnly:
+      description: This console API was started read-only.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
     BadRequest:
       description: A parameter is invalid.
       content:
@@ -262,7 +390,7 @@ components:
         secrets: {type: string, enum: [confirm, block]}
     Agent:
       type: object
-      required: [id, name, account_id, status, status_at, spend_today, scope, api_key, key_expires_at, prev_key_until, spiffe_id, rails]
+      required: [id, name, account_id, status, status_at, spend_today, scope, api_key, key_expires_at, prev_key_until, spiffe_id, rails, version]
       properties:
         id: {type: string}
         name: {type: string}
@@ -279,15 +407,48 @@ components:
           type: array
           description: Rails the agent paid on in the last 30 days.
           items: {type: string, enum: [x402, bank]}
+        version: {type: string, description: The agent's version (ETag); send it as If-Match to change the agent.}
     Policy:
       type: object
-      required: [agent_id, agent_name, account_id, status, scope]
+      required: [agent_id, agent_name, account_id, status, scope, version]
       properties:
+        version: {type: string, description: "The agent's version; If-Match for PUT /console/v1/policies/agents/{id}."}
         agent_id: {type: string}
         agent_name: {type: string}
         account_id: {type: string}
         status: {type: string}
         scope: {$ref: "#/components/schemas/Scope"}
+    Limit:
+      description: "An amount in USD as a decimal string above 0 (at most 9 decimals, at most 1000000), or null for no limit. 0 is refused, since Gate cannot yet enforce a zero limit."
+      oneOf:
+        - {type: string, pattern: "^(0|[1-9][0-9]{0,6})(\\.[0-9]{1,9})?$"}
+        - {type: "null"}
+    PolicyEdit:
+      type: object
+      additionalProperties: false
+      description: An agent's whole policy; every field is required. Unknown fields are refused.
+      required: [daily_budget, task_budget, velocity_per_minute, approval_threshold, models, tools, payees, secrets]
+      properties:
+        daily_budget: {$ref: "#/components/schemas/Limit"}
+        task_budget: {$ref: "#/components/schemas/Limit"}
+        velocity_per_minute: {$ref: "#/components/schemas/Limit"}
+        approval_threshold: {$ref: "#/components/schemas/Limit"}
+        models:
+          type: array
+          maxItems: 64
+          description: Model ids; a trailing * matches a prefix, "*" any.
+          items: {type: string, maxLength: 128}
+        tools:
+          type: array
+          maxItems: 128
+          description: Tool names; a trailing * matches a prefix, "*" any.
+          items: {type: string, maxLength: 128}
+        payees:
+          type: array
+          maxItems: 256
+          description: EVM addresses in EIP-55 checksummed form, bank recipient ids, or "*".
+          items: {type: string, maxLength: 128}
+        secrets: {type: string, enum: [confirm, block]}
     Payment:
       type: object
       required: [id, rail, at, account_id, agent_id, agent_name, tool, status, outcome, amount, charged, payee, decision, rule, reason, vault_outcome, vault_code, tx_hash, bank_ref]

@@ -8,7 +8,7 @@ The console API is what the product console (allowra-console) reads from. It run
 
 Every request carries an access token from your company's identity provider (OIDC). The API checks the token's signature against the provider's published keys, and checks its issuer, audience and expiry. Unsigned tokens, tokens signed with a shared secret, and keys the provider has withdrawn are refused. When the provider rotates its keys, the API picks up the new ones by itself.
 
-A claim in the token gives the user's roles: Admin, Operator, Approver or Viewer. Keycloak's `realm_access.roles` works as well, and a user with none of these roles is a Viewer. Everything in this version is read-only, so every role may read every page.
+A claim in the token gives the user's roles: Admin, Operator, Approver or Viewer. Keycloak's `realm_access.roles` works as well, and a user with none of these roles is a Viewer. Every role may read. Only an Operator or an Admin may change something.
 
 ## Each customer sees only its own data
 
@@ -23,7 +23,19 @@ Another claim names the user's tenant, and a small file maps each tenant to the 
 - `policies`: the limits and allowlists in force for one agent or one account.
 - `vault/status`: what Gate itself recorded about signing through QuorumVault. It calls no Vault endpoint.
 
-Pages hold at most 200 rows and cover at most 92 days. The full description is [api/console-v1.yaml](../api/console-v1.yaml) (OpenAPI 3.1), and a test keeps it equal to the server.
+Pages hold at most 200 rows and cover at most 92 days.
+
+## Changing agents
+
+An Operator or Admin can kill and resume an agent, rename it, and replace its policy: the daily, per-task and per-minute limits, the approval threshold, and the allowed models, tools and payees. A kill stops the agent's next request on every rail, and its calls in flight.
+
+Each agent has a version. A change must name the version it was based on (the `If-Match` header). If someone changed the agent in the meantime, the API refuses with the current state, so nobody overwrites a change they have not seen. A kill may skip this, so an emergency stop never fails.
+
+Limits are dollar amounts as text, such as `"25.50"`. No limit is `null`. A limit of `0` is refused for now: Gate's policy engine reads 0 as "no limit", and the console must never set an unlimited budget by accident. To stop all spending, kill the agent.
+
+Payees are EVM addresses written in their checksummed form, or bank recipient ids. Unknown fields, oversized lists and malformed entries are refused.
+
+Every change, and only a change that went through, is recorded in its own audit table with who made it, the tenant, the agent, the state before and after, and a request id. The change and its record commit together. Reads run in read-only database sessions; changes use a separate session in one code path. To run the API without any changes, set `AG_CONSOLE_API_READ_ONLY`. The full description is [api/console-v1.yaml](../api/console-v1.yaml) (OpenAPI 3.1), and a test keeps it equal to the server.
 
 ## Running it
 

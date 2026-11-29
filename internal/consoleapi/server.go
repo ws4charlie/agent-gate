@@ -42,9 +42,10 @@ type Config struct {
 }
 
 type Server struct {
-	cfg  Config
-	pool *pgxpool.Pool
-	now  func() time.Time
+	cfg   Config
+	pool  *pgxpool.Pool // read-only transactions: every read
+	wpool *pgxpool.Pool // read-write: used only by writeAgent (write.go)
+	now   func() time.Time
 
 	refusedMu   sync.Mutex
 	refused     int       // tokens refused since the last summary line
@@ -70,7 +71,10 @@ func (s *Server) noteRefusal(err error) {
 	s.refused, s.refusedLast = 0, now
 }
 
-func New(cfg Config, pool *pgxpool.Pool) (*Server, error) {
+// New takes two pools: pool for reads (read-only sessions, ConfigurePool) and
+// wpool for writes (ConfigureWritePool). wpool may be nil: then the write
+// endpoints answer 503 and the API is read-only, as before U3a.
+func New(cfg Config, pool, wpool *pgxpool.Pool) (*Server, error) {
 	if cfg.Verifier == nil {
 		return nil, errors.New("console-api: no token verifier")
 	}
@@ -91,7 +95,7 @@ func New(cfg Config, pool *pgxpool.Pool) (*Server, error) {
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
-	return &Server{cfg: cfg, pool: pool, now: time.Now}, nil
+	return &Server{cfg: cfg, pool: pool, wpool: wpool, now: time.Now}, nil
 }
 
 // Route is one API endpoint and the query parameters it takes; Routes is
@@ -103,12 +107,17 @@ type Route struct {
 
 type endpoint struct {
 	Route
-	h func(http.ResponseWriter, *http.Request, Principal)
+	min Role // the role the endpoint needs
+	h   func(http.ResponseWriter, *http.Request, Principal)
 }
 
 func (s *Server) endpoints() []endpoint {
 	get := func(p string, h func(http.ResponseWriter, *http.Request, Principal), query ...string) endpoint {
-		return endpoint{Route{http.MethodGet, p, query}, h}
+		return endpoint{Route{http.MethodGet, p, query}, RoleViewer, h}
+	}
+	// Writes need Operator (Admin also may); Viewer and Approver are refused.
+	write := func(method, p string, h func(http.ResponseWriter, *http.Request, Principal)) endpoint {
+		return endpoint{Route{method, p, nil}, RoleOperator, s.needWritePool(h)}
 	}
 	return []endpoint{
 		get("/console/v1/me", s.handleMe),
@@ -118,6 +127,10 @@ func (s *Server) endpoints() []endpoint {
 		get("/console/v1/payments", s.handlePayments, "rail", "outcome", "agent", "from", "to", "limit", "cursor"),
 		get("/console/v1/policies", s.handlePolicies, "agent", "account"),
 		get("/console/v1/vault/status", s.handleVaultStatus),
+		write(http.MethodPost, "/console/v1/agents/{id}/kill", s.handleKill),
+		write(http.MethodPost, "/console/v1/agents/{id}/resume", s.handleResume),
+		write(http.MethodPatch, "/console/v1/agents/{id}", s.handleRename),
+		write(http.MethodPut, "/console/v1/policies/agents/{id}", s.handleSetAgentPolicy),
 	}
 }
 
@@ -136,8 +149,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok\n")) })
 	mux.HandleFunc("GET /readyz", s.handleReady)
 	for _, e := range s.endpoints() {
-		// Every endpoint in U2a is a read and needs at least Viewer.
-		mux.Handle(e.Method+" "+e.Path, s.authed(RoleViewer, onlyQuery(e.Query, e.h)))
+		mux.Handle(e.Method+" "+e.Path, s.authed(e.min, onlyQuery(e.Query, e.h)))
 	}
 	mux.HandleFunc("/console/", func(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "not_found", "no such endpoint")
@@ -183,14 +195,15 @@ func (s *Server) cors(h http.Handler) http.Handler {
 				return
 			}
 			w.Header().Set("Access-Control-Allow-Origin", origin)
-			w.Header().Set("Access-Control-Allow-Methods", "GET")
-			w.Header().Set("Access-Control-Allow-Headers", "Authorization")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, If-Match")
 			w.Header().Set("Access-Control-Max-Age", "600")
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 		if allowed {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Expose-Headers", "ETag, X-Request-Id")
 		}
 		h.ServeHTTP(w, r)
 	})
@@ -278,11 +291,34 @@ type usd struct {
 
 func dollars(n int64) usd { return usd{Nanos: n, USD: money.Nanos(n).String()} }
 
+// needWritePool answers 503 when the server has no write pool.
+func (s *Server) needWritePool(h func(http.ResponseWriter, *http.Request, Principal)) func(http.ResponseWriter, *http.Request, Principal) {
+	return func(w http.ResponseWriter, r *http.Request, p Principal) {
+		if s.wpool == nil {
+			writeErr(w, http.StatusServiceUnavailable, "read_only", "this console API was started without writes")
+			return
+		}
+		h(w, r, p)
+	}
+}
+
+// ConfigureWritePool is the write pool's setup: times in UTC, read-write
+// sessions, few connections, and a statement timeout.
+func ConfigureWritePool(pc *pgxpool.Config) {
+	pc.ConnConfig.RuntimeParams["statement_timeout"] = "10000"
+	pc.MaxConns = 4
+	utcTimes(pc)
+}
+
 // ConfigurePool sets what every console API connection needs: read-only
 // transactions (the API never writes, and the database refuses it if a bug
 // tried) and times decoded in UTC, as the spec promises.
 func ConfigurePool(pc *pgxpool.Config) {
 	pc.ConnConfig.RuntimeParams["default_transaction_read_only"] = "on"
+	utcTimes(pc)
+}
+
+func utcTimes(pc *pgxpool.Config) {
 	prev := pc.AfterConnect
 	pc.AfterConnect = func(ctx context.Context, c *pgx.Conn) error {
 		c.TypeMap().RegisterType(&pgtype.Type{Name: "timestamptz", OID: pgtype.TimestamptzOID,

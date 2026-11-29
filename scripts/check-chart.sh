@@ -52,6 +52,8 @@ for k in Deployment Service ConfigMap NetworkPolicy; do
     bad "vault: no console-api $k"
 done
 if grep -q 'console-api' "$tmp/sim.yaml"; then bad "sim: renders console-api with consoleApi.enabled=false"; fi
+helm template t "$chart" -f "$chart/ci/vault-values.yaml" --set consoleApi.readOnly=true | grep -q 'name: AG_CONSOLE_API_READ_ONLY, value: "true"' ||
+  bad "consoleApi.readOnly=true does not set AG_CONSOLE_API_READ_ONLY"
 capi=$(awk '/^kind: Deployment$/{d=1; buf=""} d{buf=buf"\n"$0} /^---$/{if (d && buf ~ /console-api/) print buf; d=0} END{if (d && buf ~ /console-api/) print buf}' "$tmp/vault.yaml")
 for v in AG_CONSOLE_API_ISSUER AG_CONSOLE_API_AUDIENCE AG_CONSOLE_API_TENANTS AG_CONSOLE_API_ORIGINS AG_VAULT_URL AG_VAULT_CERT DATABASE_URL; do
   grep -q "name: $v" <<<"$capi" || bad "console-api: $v is not set"

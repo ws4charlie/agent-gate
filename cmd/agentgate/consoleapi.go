@@ -28,6 +28,7 @@ const (
 	EnvConsoleAPIOrigins     = "AG_CONSOLE_API_ORIGINS"
 	EnvConsoleAPILowBalance  = "AG_CONSOLE_API_LOW_BALANCE_USD"
 	EnvConsoleAPIJWKSHosts   = "AG_CONSOLE_API_JWKS_HOSTS"
+	EnvConsoleAPIReadOnly    = "AG_CONSOLE_API_READ_ONLY"
 )
 
 // consoleAPICmd is `agentgate console-api`: the product console's read API.
@@ -44,6 +45,7 @@ func consoleAPICmd(ctx context.Context, args []string, stdout io.Writer) error {
 	origins := c.fs.String("origins", os.Getenv(EnvConsoleAPIOrigins), "console origins allowed by CORS, comma-separated, exact (default $"+EnvConsoleAPIOrigins+")")
 	lowBalance := c.fs.String("low-balance-usd", os.Getenv(EnvConsoleAPILowBalance), "alert when an account's available balance is below this (default $"+EnvConsoleAPILowBalance+"; empty: off)")
 	jwksHosts := c.fs.String("jwks-hosts", os.Getenv(EnvConsoleAPIJWKSHosts), "hosts besides the issuer's that its jwks_uri may name, comma-separated (default $"+EnvConsoleAPIJWKSHosts+"; empty: the issuer's host only)")
+	readOnly := c.fs.Bool("read-only", envBool(EnvConsoleAPIReadOnly), "serve reads only: no write endpoints, no read-write database session (default $"+EnvConsoleAPIReadOnly+")")
 	logFormat := c.fs.String("log-format", envOr("AG_LOG_FORMAT", "text"), "log format on stderr: text or json")
 	if err := c.fs.Parse(args); err != nil {
 		return err
@@ -73,16 +75,25 @@ func consoleAPICmd(ctx context.Context, args []string, stdout io.Writer) error {
 	if dbURL == "" {
 		return errors.New("console-api: DATABASE_URL is required")
 	}
-	pool, err := openReadOnly(ctx, dbURL)
+	pool, err := openPool(ctx, dbURL, consoleapi.ConfigurePool)
 	if err != nil {
 		return err
 	}
 	defer pool.Close()
+	// Writes get their own pool, used by one reviewed code path (consoleapi
+	// write.go); reads stay on read-only sessions.
+	var wpool *pgxpool.Pool
+	if !*readOnly {
+		if wpool, err = openPool(ctx, dbURL, consoleapi.ConfigureWritePool); err != nil {
+			return err
+		}
+		defer wpool.Close()
+	}
 	srv, err := consoleapi.New(consoleapi.Config{Verifier: ver, RoleClaim: *roleClaim, TenantClaim: *tenantClaim,
 		Tenants: tenants, Origins: csv(*origins), LowBalance: low, Log: log,
 		// Gate's own Vault settings, if this process has them: only whether
 		// the signer is configured and the client certificate's expiry.
-		VaultConfigured: os.Getenv(vaultsign.EnvURL) != "", VaultCertFile: os.Getenv(vaultsign.EnvCert)}, pool)
+		VaultConfigured: os.Getenv(vaultsign.EnvURL) != "", VaultCertFile: os.Getenv(vaultsign.EnvCert)}, pool, wpool)
 	if err != nil {
 		return err
 	}
@@ -96,7 +107,11 @@ func consoleAPICmd(ctx context.Context, args []string, stdout io.Writer) error {
 		defer cancel()
 		_ = hs.Shutdown(sc)
 	}()
-	fmt.Fprintf(stdout, "agentgate console-api listening on %s (issuer %s, %d tenants)\n", *listen, *issuer, len(tenants))
+	mode := "reads and writes"
+	if *readOnly {
+		mode = "read only"
+	}
+	fmt.Fprintf(stdout, "agentgate console-api listening on %s (issuer %s, %d tenants, %s)\n", *listen, *issuer, len(tenants), mode)
 	if err := hs.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
@@ -104,15 +119,15 @@ func consoleAPICmd(ctx context.Context, args []string, stdout io.Writer) error {
 	return nil
 }
 
-// openReadOnly opens a pool whose every transaction is read-only: the
-// console API never writes, and the database refuses it if a bug tried.
-func openReadOnly(ctx context.Context, url string) (*pgxpool.Pool, error) {
+// openPool opens a pool set up by configure (read-only for reads, read-write
+// for the write path).
+func openPool(ctx context.Context, url string, configure func(*pgxpool.Config)) (*pgxpool.Pool, error) {
 	pc, err := pgxpool.ParseConfig(url)
 	if err != nil {
 		return nil, fmt.Errorf("console-api: DATABASE_URL: %w", err)
 	}
-	consoleapi.ConfigurePool(pc)
 	pc.MaxConns = 8
+	configure(pc)
 	pool, err := pgxpool.NewWithConfig(ctx, pc)
 	if err != nil {
 		return nil, err

@@ -55,11 +55,19 @@ func newRig(t *testing.T) *rig {
 	if _, err := ro.Exec(context.Background(), `INSERT INTO accounts (id, name) VALUES ('x', 'x')`); err == nil {
 		t.Fatal("the read-only pool accepted a write")
 	}
+	// And a read-write pool for the write path, as the command opens it.
+	wc := pool.Config().Copy()
+	ConfigureWritePool(wc)
+	rw, err := pgxpool.NewWithConfig(context.Background(), wc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(rw.Close)
 	idp := newIdP(t)
 	ver := newTestVerifier(t, idp)
 	s, err := New(Config{Verifier: ver, Tenants: testTenants, Origins: []string{"https://console.example.com"},
 		LowBalance: money.Nanos(5e9), VaultConfigured: true, VaultCertFile: writeCert(t, 10*24*time.Hour),
-		Log: slog.New(slog.NewTextHandler(io.Discard, nil))}, ro)
+		Log: slog.New(slog.NewTextHandler(io.Discard, nil))}, ro, rw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -434,7 +442,7 @@ func TestCORS(t *testing.T) {
 		t.Errorf("a GET from another origin got CORS headers: %v", resp.Header)
 	}
 	for _, bad := range []string{"*", "https://console.example.com/", "http://console.example.com", ""} {
-		if _, err := New(Config{Verifier: &Verifier{}, Tenants: testTenants, Origins: []string{bad}}, nil); err == nil {
+		if _, err := New(Config{Verifier: &Verifier{}, Tenants: testTenants, Origins: []string{bad}}, nil, nil); err == nil {
 			t.Errorf("origin %q accepted in config", bad)
 		}
 	}

@@ -149,6 +149,9 @@ consoleApi:
   # empty: the issuer's own host only. The IdP is always reached over https, no redirects.
   jwksHosts: []
   lowBalanceUSD: ""            # AG_CONSOLE_API_LOW_BALANCE_USD; empty: no alert
+  # true: reads only (AG_CONSOLE_API_READ_ONLY): no write endpoints, no
+  # read-write database session. Writes need Operator or Admin and If-Match.
+  readOnly: false
   # Who may call it (with networkPolicy.enabled). Default: any pod in the release namespace.
   ingressFrom:
     - podSelector: {}

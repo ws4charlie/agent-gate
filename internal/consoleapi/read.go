@@ -104,6 +104,8 @@ type agentView struct {
 	PrevKeyUntil *time.Time `json:"prev_key_until"` // a rotated-away key still in its grace period
 	SpiffeID     string     `json:"spiffe_id"`
 	Rails        []string   `json:"rails"` // rails the agent paid on in the last 30 days: x402, bank
+	// Version is the agent's ETag: send it as If-Match on a write.
+	Version string `json:"version"`
 }
 
 // nearLimit is the share of the daily budget from which an active agent is near its limit.
@@ -144,6 +146,7 @@ func (s *Server) agents(ctx context.Context, accts []string, id string) ([]agent
 		if err := json.Unmarshal(scope, &sc); err != nil {
 			return a, err
 		}
+		a.Version = agentState{Name: a.Name, Status: a.Status, Scope: sc}.version() // before near_limit, which is a view
 		a.Scope, a.SpendToday = viewScope(sc), dollars(spent)
 		a.APIKey = "off"
 		if keyOn {
@@ -186,6 +189,7 @@ func (s *Server) handleAgent(w http.ResponseWriter, r *http.Request, p Principal
 		writeErr(w, http.StatusNotFound, "not_found", "no such agent")
 		return
 	}
+	w.Header().Set("ETag", list[0].Version)
 	writeJSON(w, http.StatusOK, list[0])
 }
 
@@ -197,6 +201,7 @@ type policyView struct {
 	AccountID string    `json:"account_id"`
 	Status    string    `json:"status"`
 	Scope     scopeView `json:"scope"`
+	Version   string    `json:"version"` // the agent's ETag, for If-Match on PUT /policies/agents/{id}
 }
 
 func (s *Server) handlePolicies(w http.ResponseWriter, r *http.Request, p Principal) {
@@ -228,6 +233,7 @@ func (s *Server) handlePolicies(w http.ResponseWriter, r *http.Request, p Princi
 		var sc policy.Scope
 		err := json.Unmarshal(scope, &sc)
 		v.Scope = viewScope(sc)
+		v.Version = agentState{Name: v.AgentName, Status: v.Status, Scope: sc}.version()
 		return v, err
 	})
 	if err != nil {

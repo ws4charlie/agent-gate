@@ -1,0 +1,412 @@
+package consoleapi
+
+import (
+	"context"
+	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+type resp struct {
+	code int
+	body string
+	etag string
+}
+
+// do sends a request with a JSON body (or none) and If-Match (or none).
+func (r *rig) do(method, path, tok, ifMatch, body string) resp {
+	r.t.Helper()
+	var rd io.Reader
+	if body != "" {
+		rd = strings.NewReader(body)
+	}
+	req, _ := http.NewRequest(method, r.srv.URL+path, rd)
+	if tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	if ifMatch != "" {
+		req.Header.Set("If-Match", ifMatch)
+	}
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	defer res.Body.Close()
+	b, _ := io.ReadAll(res.Body)
+	return resp{res.StatusCode, string(b), res.Header.Get("ETag")}
+}
+
+// version reads an agent's current ETag through the API.
+func (r *rig) version(tenant, id string) string {
+	r.t.Helper()
+	res := r.do(http.MethodGet, "/console/v1/agents/"+id, r.idp.token(tenant, "viewer"), "", "")
+	if res.code != 200 || res.etag == "" {
+		r.t.Fatalf("GET agent %s: %d %s", id, res.code, res.body)
+	}
+	return res.etag
+}
+
+// auditRows counts console_audit rows (optionally for one agent).
+func (r *rig) auditRows(id string) int {
+	r.t.Helper()
+	var n int
+	q, args := `SELECT count(*) FROM console_audit`, []any{}
+	if id != "" {
+		q, args = q+` WHERE target_id = $1`, []any{id}
+	}
+	if err := r.pool.QueryRow(context.Background(), q, args...).Scan(&n); err != nil {
+		r.t.Fatal(err)
+	}
+	return n
+}
+
+func (r *rig) agentRow(id string) (name, status string, scope map[string]any) {
+	r.t.Helper()
+	var raw []byte
+	if err := r.pool.QueryRow(context.Background(), `SELECT name, status, scope FROM agents WHERE id = $1`, id).Scan(&name, &status, &raw); err != nil {
+		r.t.Fatal(err)
+	}
+	_ = json.Unmarshal(raw, &scope)
+	return
+}
+
+const goodPolicy = `{"daily_budget":"25.50","task_budget":null,"velocity_per_minute":"1","approval_threshold":"2.00",
+	"models":["claude-sonnet-5-5","openai/*"],"tools":["echo","premium"],
+	"payees":["0x70997970C51812dc3A010C7d01b50e0d17dc79C8","rcp_northwind"],"secrets":"block"}`
+
+// writes is every write endpoint, as (method, path for agent id, body).
+func writes(id string) []struct{ name, method, path, body string } {
+	return []struct{ name, method, path, body string }{
+		{"kill", http.MethodPost, "/console/v1/agents/" + id + "/kill", ""},
+		{"resume", http.MethodPost, "/console/v1/agents/" + id + "/resume", ""},
+		{"rename", http.MethodPatch, "/console/v1/agents/" + id, `{"name":"` + id + `-renamed"}`},
+		{"set_policy", http.MethodPut, "/console/v1/policies/agents/" + id, goodPolicy},
+	}
+}
+
+// Roles: Operator and Admin write; Viewer, Approver and an unknown role get
+// 403; no token 401; a token with an unknown tenant 403. Nothing is audited
+// for a refusal.
+func TestWriteRoles(t *testing.T) {
+	r := newRig(t)
+	for _, w := range writes("acme-bot") {
+		for _, c := range []struct {
+			name  string
+			token string
+			want  int
+		}{
+			{"viewer", r.idp.token("acme", "viewer"), 403},
+			{"approver", r.idp.token("acme", "approver"), 403},
+			{"unknown role", r.idp.token("acme", "superuser"), 403},
+			{"no token", "", 401},
+			{"unknown tenant", r.idp.token("initech", "admin"), 403},
+			{"operator", r.idp.token("acme", "operator"), 200},
+			{"admin", r.idp.token("acme", "admin"), 200},
+		} {
+			before := r.auditRows("")
+			v := r.version("acme", "acme-bot")
+			res := r.do(w.method, w.path, c.token, v, w.body)
+			if res.code != c.want {
+				t.Errorf("%s as %s: HTTP %d, want %d: %s", w.name, c.name, res.code, c.want, res.body)
+			}
+			want := 0
+			if c.want == 200 {
+				want = 1
+			}
+			if got := r.auditRows("") - before; got != want {
+				t.Errorf("%s as %s: %d audit rows, want %d", w.name, c.name, got, want)
+			}
+			if w.name == "rename" && c.want == 200 { // rename back so the next call's body is new again
+				r.do(http.MethodPatch, w.path, r.idp.token("acme", "admin"), r.version("acme", "acme-bot"), `{"name":"acme-bot"}`)
+			}
+		}
+	}
+}
+
+// The cross-tenant guard for writes: acme can change no globex agent (404,
+// the same as an agent that does not exist), the agent stays as it was and no
+// audit row is written; and the other way round.
+func TestNoCrossTenantWrites(t *testing.T) {
+	r := newRig(t)
+	for _, pair := range [][2]string{{"acme", "globex"}, {"globex", "acme"}} {
+		own, other := pair[0], pair[1]
+		tok := r.idp.token(own, "admin")
+		victim := other + "-bot"
+		v := r.version(other, victim)
+		name0, status0, scope0 := r.agentRow(victim)
+		for _, w := range writes(victim) {
+			for _, ifMatch := range []string{v, "*"} {
+				res := r.do(w.method, w.path, tok, ifMatch, w.body)
+				if w.name != "kill" && ifMatch == "*" {
+					continue // refused before the tenant is even looked at (428)
+				}
+				if res.code != 404 {
+					t.Errorf("%s writes %s %s (If-Match %s): HTTP %d, want 404: %s", own, w.name, victim, ifMatch, res.code, res.body)
+				}
+				if strings.Contains(strings.ToLower(res.body), other) {
+					t.Errorf("%s writes %s: the refusal leaks %s data: %s", own, w.name, other, res.body)
+				}
+			}
+		}
+		name1, status1, scope1 := r.agentRow(victim)
+		b0, _ := json.Marshal(scope0)
+		b1, _ := json.Marshal(scope1)
+		if name0 != name1 || status0 != status1 || string(b0) != string(b1) {
+			t.Errorf("%s changed %s: %s/%s/%s -> %s/%s/%s", own, victim, name0, status0, b0, name1, status1, b1)
+		}
+		if n := r.auditRows(victim); n != 0 {
+			t.Errorf("%d audit rows for %s after %s's refused writes", n, victim, own)
+		}
+	}
+}
+
+func TestIfMatch(t *testing.T) {
+	r := newRig(t)
+	tok := r.idp.token("acme", "operator")
+	path := "/console/v1/policies/agents/acme-bot"
+	v0 := r.version("acme", "acme-bot")
+
+	if res := r.do(http.MethodPut, path, tok, "", goodPolicy); res.code != 428 || !strings.Contains(res.body, "precondition_required") {
+		t.Errorf("no If-Match: %d %s", res.code, res.body)
+	}
+	if res := r.do(http.MethodPut, path, tok, "*", goodPolicy); res.code != 428 {
+		t.Errorf("If-Match * on a policy write: %d %s", res.code, res.body)
+	}
+	res := r.do(http.MethodPut, path, tok, v0, goodPolicy)
+	if res.code != 200 || res.etag == "" || res.etag == v0 {
+		t.Fatalf("current If-Match: %d etag %q (was %q): %s", res.code, res.etag, v0, res.body)
+	}
+	var after agentView
+	_ = json.Unmarshal([]byte(res.body), &after)
+	if after.Version != res.etag || after.Scope.DailyBudget.USD != "25.5" || after.Scope.Secrets != "block" {
+		t.Errorf("after the write: %+v", after)
+	}
+	// v0 is stale now: 409 with the current state and its version.
+	stale := r.do(http.MethodPut, path, tok, v0, strings.Replace(goodPolicy, "25.50", "99", 1))
+	var conflict struct {
+		Error   string    `json:"error"`
+		Current agentView `json:"current"`
+	}
+	_ = json.Unmarshal([]byte(stale.body), &conflict)
+	if stale.code != 409 || conflict.Error != "version_conflict" || conflict.Current.Version != res.etag ||
+		conflict.Current.Scope.DailyBudget.USD != "25.5" || stale.etag != res.etag {
+		t.Errorf("stale If-Match: %d %s", stale.code, stale.body)
+	}
+	// Kill accepts * (an emergency stop must not fail on a stale page).
+	if k := r.do(http.MethodPost, "/console/v1/agents/acme-bot/kill", tok, "*", ""); k.code != 200 || !strings.Contains(k.body, `"status":"killed"`) {
+		t.Errorf("kill with If-Match *: %d %s", k.code, k.body)
+	}
+	// A kill changed the version: the policy write from before it is stale.
+	if s := r.do(http.MethodPut, path, tok, res.etag, goodPolicy); s.code != 409 {
+		t.Errorf("policy write after a kill with the old version: %d", s.code)
+	}
+}
+
+func TestPolicyValidation(t *testing.T) {
+	r := newRig(t)
+	tok := r.idp.token("acme", "operator")
+	path := "/console/v1/policies/agents/acme-bot"
+	set := func(field, value string) string {
+		var m map[string]json.RawMessage
+		_ = json.Unmarshal([]byte(goodPolicy), &m)
+		if value == "<missing>" {
+			delete(m, field)
+		} else {
+			m[field] = json.RawMessage(value)
+		}
+		b, _ := json.Marshal(m)
+		return string(b)
+	}
+	long := func(n int) string {
+		items := make([]string, n)
+		for i := range items {
+			items[i] = `"tool-` + strings.Repeat("x", 3) + string(rune('a'+i%26)) + `-` + itoa(i) + `"`
+		}
+		return "[" + strings.Join(items, ",") + "]"
+	}
+	for _, c := range []struct {
+		name, body string
+		want       int
+		wantMsg    string
+	}{
+		{"good", goodPolicy, 200, ""},
+		{"null means no limit", set("daily_budget", "null"), 200, ""},
+		{"zero is refused, never unlimited", set("daily_budget", `"0"`), 400, "0 is not accepted"},
+		{"zero with decimals", set("approval_threshold", `"0.00"`), 400, "0 is not accepted"},
+		{"negative", set("daily_budget", `"-5"`), 400, "non-negative"},
+		{"a number, not a string", set("daily_budget", "25"), 400, "decimal string"},
+		{"too many decimals", set("daily_budget", `"1.0000000001"`), 400, "decimal"},
+		{"over the cap", set("daily_budget", `"2000000"`), 400, "over"},
+		{"exponent", set("daily_budget", `"1e3"`), 400, "decimal"},
+		{"missing field", set("task_budget", "<missing>"), 400, "required"},
+		{"unknown field", set("monthly_budget", `"10"`), 400, "unknown field"},
+		{"lowercase EVM address", set("payees", `["0x70997970c51812dc3a010c7d01b50e0d17dc79c8"]`), 400, "EIP-55"},
+		{"bad EIP-55 checksum", set("payees", `["0x70997970C51812dc3a010C7d01b50e0d17dc79C8"]`), 400, "EIP-55"},
+		{"short address", set("payees", `["0x1234"]`), 400, "EVM address"},
+		{"payee with a space", set("payees", `["acme payee"]`), 400, "not an EVM address or a bank recipient id"},
+		{"any payee", set("payees", `["*"]`), 200, ""},
+		{"tool with a space", set("tools", `["bad tool"]`), 400, "tool name"},
+		{"model wildcard in the middle", set("models", `["claude-*-5"]`), 400, "model id"},
+		{"too many tools", set("tools", long(129)), 400, "at most 128"},
+		{"null list", set("tools", "null"), 400, "array"},
+		{"secrets", set("secrets", `"maybe"`), 400, "confirm or block"},
+		{"trailing data", goodPolicy + "{}", 400, "trailing"},
+		{"not JSON", "daily=5", 400, "invalid JSON"},
+	} {
+		res := r.do(http.MethodPut, path, tok, r.version("acme", "acme-bot"), c.body)
+		if res.code != c.want || (c.wantMsg != "" && !strings.Contains(res.body, c.wantMsg)) {
+			t.Errorf("%s: HTTP %d, want %d (%q): %s", c.name, res.code, c.want, c.wantMsg, res.body)
+		}
+	}
+	_, _, scope := r.agentRow("acme-bot")
+	if scope["daily_budget_nanos"] != float64(25_500_000_000) {
+		t.Errorf("stored scope after the last good write: %v", scope)
+	}
+	// Wrong content type.
+	req, _ := http.NewRequest(http.MethodPut, r.srv.URL+path, strings.NewReader(goodPolicy))
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("If-Match", r.version("acme", "acme-bot"))
+	req.Header.Set("Content-Type", "text/plain")
+	if res, _ := http.DefaultClient.Do(req); res.StatusCode != 415 {
+		t.Errorf("text/plain body: %d", res.StatusCode)
+	}
+}
+
+func itoa(i int) string { return strconv.Itoa(i) }
+
+// Every write appends exactly one audit row with the right before and after;
+// a no-op (killing a killed agent) is audited too, as unchanged.
+func TestWritesAreAudited(t *testing.T) {
+	r := newRig(t)
+	tok := r.idp.token("acme", "operator")
+	type row struct {
+		Action, ActorSub, Tenant, Account string
+		Changed                           bool
+		Before, After                     agentState
+		RequestID                         string
+	}
+	last := func() row {
+		var x row
+		var b, a []byte
+		if err := r.pool.QueryRow(context.Background(), `SELECT action, actor_sub, tenant, account_id, changed, before, after, request_id
+			FROM console_audit ORDER BY id DESC LIMIT 1`).Scan(&x.Action, &x.ActorSub, &x.Tenant, &x.Account, &x.Changed, &b, &a, &x.RequestID); err != nil {
+			t.Fatal(err)
+		}
+		_ = json.Unmarshal(b, &x.Before)
+		_ = json.Unmarshal(a, &x.After)
+		return x
+	}
+	steps := []struct {
+		method, path, body string
+		check              func(row) bool
+	}{
+		{http.MethodPost, "/console/v1/agents/acme-bot/kill", "", func(x row) bool {
+			return x.Action == "kill" && x.Changed && x.Before.Status == "active" && x.After.Status == "killed"
+		}},
+		{http.MethodPost, "/console/v1/agents/acme-bot/kill", "", func(x row) bool {
+			return x.Action == "kill" && !x.Changed && x.Before.Status == "killed" && x.After.Status == "killed"
+		}},
+		{http.MethodPost, "/console/v1/agents/acme-bot/resume", "", func(x row) bool {
+			return x.Action == "resume" && x.Changed && x.After.Status == "active"
+		}},
+		{http.MethodPatch, "/console/v1/agents/acme-bot", `{"name":"acme-buyer"}`, func(x row) bool {
+			return x.Action == "rename" && x.Before.Name == "acme-bot" && x.After.Name == "acme-buyer"
+		}},
+		{http.MethodPut, "/console/v1/policies/agents/acme-bot", goodPolicy, func(x row) bool {
+			return x.Action == "set_policy" && x.Before.Scope.DailyBudget == 1_000_000_000 && x.After.Scope.DailyBudget == 25_500_000_000 &&
+				x.After.Scope.Secrets == "block" && len(x.After.Scope.Payees) == 2
+		}},
+	}
+	for i, s := range steps {
+		n0 := r.auditRows("")
+		res := r.do(s.method, s.path, tok, r.version("acme", "acme-bot"), s.body)
+		if res.code != 200 {
+			t.Fatalf("step %d: %d %s", i, res.code, res.body)
+		}
+		if got := r.auditRows("") - n0; got != 1 {
+			t.Errorf("step %d: %d audit rows, want 1", i, got)
+		}
+		x := last()
+		if !s.check(x) || x.ActorSub != "user-acme" || x.Tenant != "acme" || x.Account != "acme-a1" || x.RequestID == "" {
+			t.Errorf("step %d: audit row %+v", i, x)
+		}
+	}
+	// Refusals are not audited: bad body, stale version, name taken.
+	n0 := r.auditRows("")
+	r.do(http.MethodPut, "/console/v1/policies/agents/acme-bot", tok, r.version("acme", "acme-bot"), `{}`)
+	r.do(http.MethodPost, "/console/v1/agents/acme-bot/resume", tok, `"0000000000000000"`, "")
+	if res := r.do(http.MethodPatch, "/console/v1/agents/acme-bot", tok, r.version("acme", "acme-bot"), `{"name":"acme-two"}`); res.code != 409 || !strings.Contains(res.body, "name_taken") {
+		t.Errorf("rename to a taken name: %d %s", res.code, res.body)
+	}
+	if got := r.auditRows(""); got != n0 {
+		t.Errorf("%d audit rows for refused writes", got-n0)
+	}
+	// The audit table is append-only.
+	if _, err := r.pool.Exec(context.Background(), `UPDATE console_audit SET action = 'x'`); err == nil {
+		t.Error("console_audit accepted an UPDATE")
+	}
+}
+
+// Reads use read-only sessions; only write.go may touch the write pool.
+// Together with newRig's check that the read pool refuses a write, no read
+// handler can change the database.
+func TestOnlyWriteGoUsesTheWritePool(t *testing.T) {
+	files, _ := filepath.Glob("*.go")
+	for _, f := range files {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		src, _ := os.ReadFile(f)
+		fs := token.NewFileSet()
+		af, err := parser.ParseFile(fs, f, src, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ast.Inspect(af, func(n ast.Node) bool {
+			if sel, ok := n.(*ast.SelectorExpr); ok && sel.Sel.Name == "wpool" {
+				allowed := f == "write.go" || (f == "server.go")
+				if !allowed {
+					t.Errorf("%s uses the write pool at %s", f, fs.Position(sel.Pos()))
+				}
+				if f == "server.go" {
+					// server.go may only store it and check it is set.
+					line := strings.TrimSpace(strings.Split(string(src), "\n")[fs.Position(sel.Pos()).Line-1])
+					if !strings.Contains(line, "wpool: wpool") && !strings.Contains(line, "s.wpool == nil") {
+						t.Errorf("server.go uses the write pool beyond storing it: %s", line)
+					}
+				}
+			}
+			return true
+		})
+	}
+}
+
+// A console API started without a write pool refuses every write with 503.
+func TestReadOnlyServerRefusesWrites(t *testing.T) {
+	r := newRig(t)
+	ro := *r
+	s, _ := New(Config{Verifier: newTestVerifier(t, r.idp), Tenants: testTenants}, r.pool, nil)
+	srv := httptestServer(t, s)
+	ro.srv = srv
+	if res := ro.do(http.MethodPost, "/console/v1/agents/acme-bot/kill", r.idp.token("acme", "admin"), "*", ""); res.code != 503 {
+		t.Errorf("kill on a read-only server: %d %s", res.code, res.body)
+	}
+}
+
+func httptestServer(t *testing.T, s *Server) *httptest.Server {
+	srv := httptest.NewServer(s.Handler())
+	t.Cleanup(srv.Close)
+	return srv
+}

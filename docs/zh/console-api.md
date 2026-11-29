@@ -8,7 +8,7 @@ Console API 是产品控制台（allowra-console）读取数据的接口。它�
 
 每个请求都带着公司身份提供方（OIDC）签发的访问令牌。API 用提供方公布的公钥验证签名，并检查签发方、受众和有效期。未签名的令牌、用共享密钥签名的令牌、以及提供方已撤下的密钥签的令牌，都会被拒绝。提供方轮换密钥后，API 会自己取到新密钥。
 
-令牌里的一个声明给出用户的角色：Admin、Operator、Approver 或 Viewer。Keycloak 的 `realm_access.roles` 也可以用；没有这些角色的用户算 Viewer。这一版全部只读，所以每个角色都能读所有页面。
+令牌里的一个声明给出用户的角色：Admin、Operator、Approver 或 Viewer。Keycloak 的 `realm_access.roles` 也可以用；没有这些角色的用户算 Viewer。所有角色都能读，只有 Operator 或 Admin 能修改。
 
 ## 每个客户只看到自己的数据
 
@@ -23,7 +23,19 @@ Console API 是产品控制台（allowra-console）读取数据的接口。它�
 - `policies`：一个 agent 或一个账户当前生效的限额和白名单。
 - `vault/status`：Gate 自己记录的、经 QuorumVault 签名的情况。不调用任何 Vault 接口。
 
-每页最多 200 行，时间范围最多 92 天。完整说明在 [api/console-v1.yaml](../../api/console-v1.yaml)（OpenAPI 3.1），有测试保证它和服务端一致。
+每页最多 200 行，时间范围最多 92 天。
+
+## 修改 agent
+
+Operator 或 Admin 可以停用和恢复 agent、改名，以及替换它的策略：每日、每任务和每分钟的限额、审批门槛，以及允许的模型、工具和收款方。停用会拦下 agent 在所有通道上的下一个请求，以及正在进行的调用。
+
+每个 agent 都有一个版本号。修改时必须带上所依据的版本（`If-Match` 头）。如果其间别人改过这个 agent，API 会拒绝并返回当前状态，这样没人会覆盖自己没看到的修改。停用可以不带版本，保证紧急停止永远不会失败。
+
+限额是文本形式的美元金额，例如 `"25.50"`。不限额用 `null`。目前拒绝 `0`：Gate 的策略引擎把 0 当作“不限额”，控制台绝不能意外设成无限额。要停止一切花费，请停用 agent。
+
+收款方是校验和格式的 EVM 地址，或银行收款人 id。未知字段、超长列表和格式不对的条目都会被拒绝。
+
+每一次成功的修改都会记入专门的审计表：谁改的、租户、哪个 agent、修改前后的状态和请求 id。修改和它的记录一起提交。读取在只读的数据库会话里进行；修改走另一个会话，只有一条代码路径。要让 API 完全不做修改，设置 `AG_CONSOLE_API_READ_ONLY`。完整说明在 [api/console-v1.yaml](../../api/console-v1.yaml)（OpenAPI 3.1），有测试保证它和服务端一致。
 
 ## 运行
 

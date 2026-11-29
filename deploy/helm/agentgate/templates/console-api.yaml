@@ -75,6 +75,9 @@ spec:
             {{- with $c.jwksHosts }}
             - {name: AG_CONSOLE_API_JWKS_HOSTS, value: {{ join "," . | quote }}}
             {{- end }}
+            {{- if $c.readOnly }}
+            - {name: AG_CONSOLE_API_READ_ONLY, value: "true"}
+            {{- end }}
             {{- with $c.lowBalanceUSD }}
             - {name: AG_CONSOLE_API_LOW_BALANCE_USD, value: {{ . | quote }}}
             {{- end }}
