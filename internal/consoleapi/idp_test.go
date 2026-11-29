@@ -34,9 +34,19 @@ type testIdP struct {
 	// discoveryRedirect answers discovery with a 302.
 	jwksMode, redirectTo, discoveryJWKS, discoveryRedirect string
 	release                                                chan struct{}
+	// rolePrefix is put before every role token() and claims() name, for a
+	// server run with Config.RolePrefix.
+	rolePrefix string
 }
 
 func newIdP(t testing.TB) *testIdP {
+	t.Helper()
+	return newIdPWith(t, func(s *httptest.Server) { s.Start() })
+}
+
+// newIdPWith starts the IdP's server with start (e.g. StartTLS with a
+// certificate from a private CA).
+func newIdPWith(t testing.TB, start func(*httptest.Server)) *testIdP {
 	t.Helper()
 	idp := &testIdP{t: t, key: map[string]any{}, release: make(chan struct{})}
 	mux := http.NewServeMux()
@@ -75,7 +85,8 @@ func newIdP(t testing.TB) *testIdP {
 		}
 		json.NewEncoder(w).Encode(keys)
 	})
-	idp.srv = httptest.NewServer(mux)
+	idp.srv = httptest.NewUnstartedServer(mux)
+	start(idp.srv)
 	t.Cleanup(func() { close(idp.release); idp.srv.Close() })
 	idp.addRSA("k1")
 	return idp
@@ -121,7 +132,11 @@ func (idp *testIdP) claims(tenant string, roles ...string) map[string]any {
 		c["org"] = tenant
 	}
 	if roles != nil {
-		c["roles"] = roles
+		named := make([]string, len(roles))
+		for i, r := range roles {
+			named[i] = idp.rolePrefix + r
+		}
+		c["roles"] = named
 	}
 	return c
 }

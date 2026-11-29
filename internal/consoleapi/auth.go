@@ -1,16 +1,21 @@
 package consoleapi
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/rsa"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -65,6 +70,54 @@ type Verifier struct {
 	lastAttempt time.Time // last fetch started, successful or not
 	lastErr     error
 	group       singleflight.Group
+}
+
+// IssuerClient is the HTTP client for the IdP (discovery and JWKS) when its
+// certificate is signed by a private CA: the system roots plus the PEM
+// bundle at caFile. It is for the verifier only; nothing else in the process
+// trusts that CA. An empty caFile gives nil (NewVerifier's default client).
+// A file that cannot be read, or holds anything but certificates, or none,
+// is an error.
+func IssuerClient(caFile string) (*http.Client, error) {
+	if caFile == "" {
+		return nil, nil
+	}
+	b, err := os.ReadFile(caFile)
+	if err != nil {
+		return nil, fmt.Errorf("console-api: issuer CA: %w", err)
+	}
+	pool, err := x509.SystemCertPool()
+	if err != nil || pool == nil {
+		pool = x509.NewCertPool()
+	}
+	n := 0
+	for rest := b; ; {
+		var blk *pem.Block
+		blk, rest = pem.Decode(rest)
+		if blk == nil {
+			if len(bytes.TrimSpace(rest)) > 0 {
+				return nil, fmt.Errorf("console-api: issuer CA %s: data that is not PEM", caFile)
+			}
+			break
+		}
+		if blk.Type != "CERTIFICATE" {
+			return nil, fmt.Errorf("console-api: issuer CA %s: a %s block, want only certificates", caFile, blk.Type)
+		}
+		c, err := x509.ParseCertificate(blk.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("console-api: issuer CA %s: %w", caFile, err)
+		}
+		pool.AddCert(c)
+		n++
+	}
+	if n == 0 {
+		return nil, fmt.Errorf("console-api: issuer CA %s: no certificate in the file", caFile)
+	}
+	// A transport of its own: http.DefaultTransport, which every other
+	// client uses, keeps the system roots only.
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+	return &http.Client{Timeout: 10 * time.Second, Transport: t}, nil
 }
 
 // NewVerifier needs both issuer and audience (an empty one would skip its

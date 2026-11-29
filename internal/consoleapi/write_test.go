@@ -102,7 +102,12 @@ func writes(id string) []struct{ name, method, path, body string } {
 // 403; no token 401; a token with an unknown tenant 403. Nothing is audited
 // for a refusal.
 func TestWriteRoles(t *testing.T) {
-	r := newRig(t)
+	for _, prefix := range []string{"", "console-"} {
+		t.Run("prefix="+prefix, func(t *testing.T) { writeRoles(t, newRigPrefix(t, prefix)) })
+	}
+}
+
+func writeRoles(t *testing.T, r *rig) {
 	for _, w := range writes("acme-bot") {
 		for _, c := range []struct {
 			name  string

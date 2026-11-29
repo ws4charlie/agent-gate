@@ -2,6 +2,8 @@ package consoleapi
 
 import (
 	"context"
+	"errors"
+	"strconv"
 	"strings"
 )
 
@@ -77,15 +79,25 @@ func stringList(v any) []string {
 }
 
 // rolesFrom maps the role claim (a name or dotted path; when it holds nothing,
-// Keycloak's realm_access.roles) to console roles, ignoring case. A user with
-// no known role is a Viewer.
-func rolesFrom(claims map[string]any, claim string) []Role {
+// Keycloak's realm_access.roles) to console roles, ignoring case. With a
+// prefix (e.g. "console-") only entries that start with exactly that prefix
+// count, and the role is what follows it: in a realm shared with another
+// product, a bare "admin" is that product's role and grants nothing here. A
+// user with no known role is a Viewer; known says whether one was found.
+func rolesFrom(claims map[string]any, claim, prefix string) (roles []Role, known bool) {
 	raw := stringList(lookup(claims, claim))
 	if len(raw) == 0 {
 		raw = stringList(lookup(claims, "realm_access.roles"))
 	}
 	have := map[Role]bool{}
 	for _, r := range raw {
+		if prefix != "" {
+			rest, ok := strings.CutPrefix(r, prefix)
+			if !ok {
+				continue
+			}
+			r = rest
+		}
 		have[Role(strings.ToLower(r))] = true
 	}
 	var out []Role
@@ -95,9 +107,18 @@ func rolesFrom(claims map[string]any, claim string) []Role {
 		}
 	}
 	if len(out) == 0 {
-		out = []Role{RoleViewer}
+		return []Role{RoleViewer}, false
 	}
-	return out
+	return out, true
+}
+
+// checkRolePrefix refuses a prefix that could never match a claim entry
+// (entries are split on spaces and commas).
+func checkRolePrefix(p string) error {
+	if strings.ContainsAny(p, " ,\t\n") {
+		return errors.New("console-api: the role prefix may not contain spaces or commas: " + strconv.Quote(p))
+	}
+	return nil
 }
 
 // tenantFrom is the tenant claim: a string, or a list holding exactly one.
