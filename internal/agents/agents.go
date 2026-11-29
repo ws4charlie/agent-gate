@@ -45,6 +45,10 @@ var (
 
 var nameRE = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 
+// ValidName says whether s may be an agent's name (the console API checks it
+// before it opens a transaction).
+func ValidName(s string) bool { return nameRE.MatchString(s) }
+
 // Agent is one stored identity. The secret is never part of it.
 type Agent struct {
 	ID, AccountID, Name string

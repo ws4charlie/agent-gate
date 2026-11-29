@@ -156,7 +156,7 @@ func TestRefusedTokenLogging(t *testing.T) {
 	idp := newIdP(t)
 	var buf bytes.Buffer
 	s, err := New(Config{Verifier: newTestVerifier(t, idp), Tenants: testTenants,
-		Log: slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))}, nil)
+		Log: slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
