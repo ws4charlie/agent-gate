@@ -230,6 +230,9 @@ func (s *Server) authed(min Role, h func(http.ResponseWriter, *http.Request, Pri
 			Tenant: tenantFrom(claims, s.cfg.TenantClaim)}
 		accts, ok := s.cfg.Tenants[p.Tenant]
 		if p.Tenant == "" || !ok {
+			if min != RoleViewer {
+				s.logRefusedWrite(p, writeAction(r), r.PathValue("id"), "unknown_tenant")
+			}
 			writeErr(w, http.StatusForbidden, "unknown_tenant", "the token names no tenant this API serves")
 			return
 		}
@@ -238,12 +241,28 @@ func (s *Server) authed(min Role, h func(http.ResponseWriter, *http.Request, Pri
 			msg := "your role may not read this"
 			if min != RoleViewer {
 				msg = "changes need the Operator or Admin role"
+				s.logRefusedWrite(p, writeAction(r), r.PathValue("id"), "role")
 			}
 			writeErr(w, http.StatusForbidden, "forbidden", msg)
 			return
 		}
 		h(w, r.WithContext(withPrincipal(r.Context(), p)), p)
 	})
+}
+
+// writeAction names a write by its route, for the refusal log line.
+func writeAction(r *http.Request) string {
+	switch {
+	case strings.HasSuffix(r.URL.Path, "/kill"):
+		return "kill"
+	case strings.HasSuffix(r.URL.Path, "/resume"):
+		return "resume"
+	case strings.HasPrefix(r.URL.Path, "/console/v1/policies/"):
+		return "set_policy"
+	case r.Method == http.MethodPatch:
+		return "rename"
+	}
+	return r.Method + " " + r.URL.Path
 }
 
 // onlyQuery refuses a query parameter the endpoint does not take, or one given twice.

@@ -1,6 +1,7 @@
 package consoleapi
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -19,6 +20,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -38,7 +40,22 @@ type rig struct {
 	idp  *testIdP
 	srv  *httptest.Server
 	pool *pgxpool.Pool // read-write, for seeding
+	s    *Server
+	log  *syncBuffer // everything the server logged (Info and up)
 }
+
+// syncBuffer is a bytes.Buffer safe for the server's goroutines.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.Write(p)
+}
+func (b *syncBuffer) String() string { b.mu.Lock(); defer b.mu.Unlock(); return b.b.String() }
 
 func newRig(t *testing.T) *rig {
 	t.Helper()
@@ -65,15 +82,16 @@ func newRig(t *testing.T) *rig {
 	t.Cleanup(rw.Close)
 	idp := newIdP(t)
 	ver := newTestVerifier(t, idp)
+	logBuf := &syncBuffer{}
 	s, err := New(Config{Verifier: ver, Tenants: testTenants, Origins: []string{"https://console.example.com"},
 		LowBalance: money.Nanos(5e9), VaultConfigured: true, VaultCertFile: writeCert(t, 10*24*time.Hour),
-		Log: slog.New(slog.NewTextHandler(io.Discard, nil))}, ro, rw)
+		Log: slog.New(slog.NewTextHandler(logBuf, nil))}, ro, rw)
 	if err != nil {
 		t.Fatal(err)
 	}
 	srv := httptest.NewServer(s.Handler())
 	t.Cleanup(srv.Close)
-	return &rig{t: t, idp: idp, srv: srv, pool: pool}
+	return &rig{t: t, idp: idp, srv: srv, pool: pool, s: s, log: logBuf}
 }
 
 // writeCert writes a throw-away client certificate (no key kept) expiring in d.
@@ -110,13 +128,14 @@ func seed(t *testing.T, pool *pgxpool.Pool) {
 	}
 	exec(`INSERT INTO accounts (id, name, balance_nanos, held_nanos) VALUES
 		('acme-a1', 'acme ops', 4000000000, 100000000), ('acme-a2', 'acme research', 20000000000, 0),
-		('globex-g1', 'globex main', 1000000000, 0)`)
+		('globex-g1', 'globex main', 1000000000, 0), ('orphan-o1', 'orphan', 1000000000, 0)`)
 	exec(`INSERT INTO agents (id, account_id, name, key_hash, scope, status, status_at, key_expires_at) VALUES
 		('acme-bot', 'acme-a1', 'acme-bot', 'h1', $1, 'active', NULL, NULL),
 		('acme-two', 'acme-a2', 'acme-two', 'h2', $2, 'active', NULL, $5),
 		('acme-dead', 'acme-a1', 'acme-dead', 'h3', $2, 'killed', $4, NULL),
 		('globex-bot', 'globex-g1', 'globex-bot', 'h4', $3, 'active', NULL, $5),
-		('globex-dead', 'globex-g1', 'globex-dead', 'h5', $3, 'killed', $4, NULL)`,
+		('globex-dead', 'globex-g1', 'globex-dead', 'h5', $3, 'killed', $4, NULL),
+		('orphan-bot', 'orphan-o1', 'orphan-bot', 'h6', $3, 'active', NULL, NULL)`,
 		scope(1000000000), scope(0), scope(2000000000), ago(60), now.Add(10*24*time.Hour))
 	exec(`INSERT INTO budget_windows (agent_id, window_key, spent_nanos) VALUES ('acme-bot', $1, 900000000), ('globex-bot', $1, 50000000)`, day)
 	exec(`INSERT INTO holds (id, account_id, idem_key, kind, amount_nanos, expires_at) VALUES
@@ -223,8 +242,8 @@ func TestNoCrossTenantRows(t *testing.T) {
 				t.Errorf("%s %s: HTTP %d, want %d: %s", own, c.path, code, c.want, body)
 				continue
 			}
-			if strings.Contains(strings.ToLower(body), other) {
-				t.Errorf("%s %s: the response holds %s data:\n%s", own, c.path, other, body)
+			if strings.Contains(strings.ToLower(body), other) || strings.Contains(strings.ToLower(body), "orphan") {
+				t.Errorf("%s %s: the response holds %s (or orphan) data:\n%s", own, c.path, other, body)
 			}
 			if c.want == 200 && !strings.Contains(strings.ToLower(body), own) && !strings.Contains(c.path, "agent="+other) {
 				t.Errorf("%s %s: the response holds none of the tenant's own data:\n%s", own, c.path, body)

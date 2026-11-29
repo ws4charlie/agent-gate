@@ -27,7 +27,7 @@ Pages hold at most 200 rows and cover at most 92 days.
 
 ## Changing agents
 
-An Operator or Admin can kill and resume an agent, rename it, and replace its policy: the daily, per-task and per-minute limits, the approval threshold, and the allowed models, tools and payees. A kill stops the agent's next request on every rail, and its calls in flight.
+An Operator or Admin can kill and resume an agent, rename it, and replace its policy: the daily, per-task and per-minute limits, the approval threshold, and the allowed models, tools and payees. A kill blocks the agent's next request on every rail. A request that already passed its policy check before the kill can still finish and be charged.
 
 Each agent has a version. A change must name the version it was based on (the `If-Match` header). If someone changed the agent in the meantime, the API refuses with the current state, so nobody overwrites a change they have not seen. A kill may skip this, so an emergency stop never fails.
 
@@ -35,7 +35,7 @@ Limits are dollar amounts as text, such as `"25.50"`. No limit is `null`. A limi
 
 Payees are EVM addresses written in their checksummed form, or bank recipient ids. Unknown fields, oversized lists and malformed entries are refused.
 
-Every change, and only a change that went through, is recorded in its own audit table with who made it, the tenant, the agent, the state before and after, and a request id. The change and its record commit together. Reads run in read-only database sessions; changes use a separate session in one code path. To run the API without any changes, set `AG_CONSOLE_API_READ_ONLY`. The full description is [api/console-v1.yaml](../api/console-v1.yaml) (OpenAPI 3.1), and a test keeps it equal to the server.
+Every change that went through is recorded in its own audit table with who made it, the tenant, the agent, the state before and after, and a request id. The change and its record commit together. The audit table holds committed changes only: a refused attempt (wrong role or tenant, an agent that does not exist, a stale or missing version, a bad body) is written to the log instead, one line with who, what, which agent and why, never the body. Reads run in read-only database sessions; changes use a separate session in one code path. To run the API without any changes, set `AG_CONSOLE_API_READ_ONLY`. The full description is [api/console-v1.yaml](../api/console-v1.yaml) (OpenAPI 3.1), and a test keeps it equal to the server.
 
 ## Running it
 

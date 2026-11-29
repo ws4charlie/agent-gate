@@ -111,7 +111,17 @@ type agentView struct {
 // nearLimit is the share of the daily budget from which an active agent is near its limit.
 const nearLimit = 0.8
 
+// querier is what the agents query runs on: the read pool, or the write
+// path's own transaction (so a write's answer needs no query after commit).
+type querier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
 func (s *Server) agents(ctx context.Context, accts []string, id string) ([]agentView, error) {
+	return s.agentsOn(ctx, s.pool, accts, id)
+}
+
+func (s *Server) agentsOn(ctx context.Context, db querier, accts []string, id string) ([]agentView, error) {
 	now := s.now().UTC()
 	q := `SELECT g.id, g.name, g.account_id, g.status, g.status_at, g.scope, g.api_key_enabled, g.key_expires_at,
 			CASE WHEN g.prev_key_hash IS NOT NULL AND g.prev_key_expires_at > $2 THEN g.prev_key_expires_at END,
@@ -129,7 +139,7 @@ func (s *Server) agents(ctx context.Context, accts []string, id string) ([]agent
 		q += ` AND g.id = $4`
 		args = append(args, id)
 	}
-	rows, err := s.pool.Query(ctx, q+` ORDER BY g.name`, args...)
+	rows, err := db.Query(ctx, q+` ORDER BY g.name`, args...)
 	if err != nil {
 		return nil, err
 	}

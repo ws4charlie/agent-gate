@@ -143,15 +143,35 @@ func TestWriteRoles(t *testing.T) {
 // audit row is written; and the other way round.
 func TestNoCrossTenantWrites(t *testing.T) {
 	r := newRig(t)
-	for _, pair := range [][2]string{{"acme", "globex"}, {"globex", "acme"}} {
+	// orphan-bot's account belongs to no tenant at all.
+	var orphanVersion string
+	{
+		var name, status string
+		var scope []byte
+		if err := r.pool.QueryRow(context.Background(), `SELECT name, status, scope FROM agents WHERE id = 'orphan-bot'`).Scan(&name, &status, &scope); err != nil {
+			t.Fatal(err)
+		}
+		var st agentState
+		st.Name, st.Status = name, status
+		_ = json.Unmarshal(scope, &st.Scope)
+		orphanVersion = st.version()
+	}
+	for _, pair := range [][2]string{{"acme", "globex"}, {"globex", "acme"}, {"acme", "orphan"}, {"globex", "orphan"}} {
 		own, other := pair[0], pair[1]
 		tok := r.idp.token(own, "admin")
 		victim := other + "-bot"
-		v := r.version(other, victim)
+		v := orphanVersion
+		if other != "orphan" {
+			v = r.version(other, victim)
+		}
 		name0, status0, scope0 := r.agentRow(victim)
 		for _, w := range writes(victim) {
 			for _, ifMatch := range []string{v, "*"} {
+				logged := strings.Count(r.log.String(), "write refused")
 				res := r.do(w.method, w.path, tok, ifMatch, w.body)
+				if n := strings.Count(r.log.String(), "write refused") - logged; n != 1 {
+					t.Errorf("%s writes %s %s: %d refusal log lines, want 1", own, w.name, victim, n)
+				}
 				if w.name != "kill" && ifMatch == "*" {
 					continue // refused before the tenant is even looked at (428)
 				}
@@ -362,10 +382,27 @@ func TestWritesAreAudited(t *testing.T) {
 	}
 }
 
+// The only lines that may use s.wpool: the write path's BEGIN, and the 503
+// check for a server started without writes.
+var allowedWpoolLines = map[string]map[string]bool{
+	"write.go":  {"tx, err := s.wpool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadWrite})": true},
+	"server.go": {"if s.wpool == nil {": true},
+}
+
 // Reads use read-only sessions; only write.go may touch the write pool.
 // Together with newRig's check that the read pool refuses a write, no read
 // handler can change the database.
 func TestOnlyWriteGoUsesTheWritePool(t *testing.T) {
+	seen := map[string]bool{}
+	defer func() {
+		for f, lines := range allowedWpoolLines {
+			for l := range lines {
+				if !seen[f+": "+l] {
+					t.Errorf("the allowed line is gone (update the list): %s: %s", f, l)
+				}
+			}
+		}
+	}()
 	files, _ := filepath.Glob("*.go")
 	for _, f := range files {
 		if strings.HasSuffix(f, "_test.go") {
@@ -379,17 +416,11 @@ func TestOnlyWriteGoUsesTheWritePool(t *testing.T) {
 		}
 		ast.Inspect(af, func(n ast.Node) bool {
 			if sel, ok := n.(*ast.SelectorExpr); ok && sel.Sel.Name == "wpool" {
-				allowed := f == "write.go" || (f == "server.go")
-				if !allowed {
-					t.Errorf("%s uses the write pool at %s", f, fs.Position(sel.Pos()))
+				line := strings.TrimSpace(strings.Split(string(src), "\n")[fs.Position(sel.Pos()).Line-1])
+				if !allowedWpoolLines[f][line] {
+					t.Errorf("%s uses the write pool outside the reviewed lines: %s: %s", f, fs.Position(sel.Pos()), line)
 				}
-				if f == "server.go" {
-					// server.go may only store it and check it is set.
-					line := strings.TrimSpace(strings.Split(string(src), "\n")[fs.Position(sel.Pos()).Line-1])
-					if !strings.Contains(line, "wpool: wpool") && !strings.Contains(line, "s.wpool == nil") {
-						t.Errorf("server.go uses the write pool beyond storing it: %s", line)
-					}
-				}
+				seen[f+": "+line] = true
 			}
 			return true
 		})
@@ -412,4 +443,73 @@ func httptestServer(t *testing.T, s *Server) *httptest.Server {
 	srv := httptest.NewServer(s.Handler())
 	t.Cleanup(srv.Close)
 	return srv
+}
+
+// If-Match must be one strong version: a weak tag or a list is 400, and
+// changes nothing.
+func TestIfMatchMustBeOneStrongVersion(t *testing.T) {
+	r := newRig(t)
+	tok := r.idp.token("acme", "operator")
+	v := r.version("acme", "acme-bot")
+	for _, m := range []string{"W/" + v, v + ", " + v, `"x", ` + v} {
+		res := r.do(http.MethodPost, "/console/v1/agents/acme-bot/kill", tok, m, "")
+		if res.code != 400 || !strings.Contains(res.body, "bad_if_match") {
+			t.Errorf("If-Match %s: %d %s", m, res.code, res.body)
+		}
+	}
+	if _, status, _ := r.agentRow("acme-bot"); status != "active" || r.auditRows("") != 0 {
+		t.Errorf("a refused If-Match changed something: status %s, %d audit rows", status, r.auditRows(""))
+	}
+}
+
+// A write's answer comes from its own transaction: with the read pool closed
+// (every read after the commit would fail), a write still answers 200 with
+// the new state, and a stale write still answers 409 with the current one.
+func TestWriteAnswersWithoutTheReadPool(t *testing.T) {
+	r := newRig(t)
+	tok := r.idp.token("acme", "operator")
+	v := r.version("acme", "acme-bot")
+	r.s.pool.Close()
+	res := r.do(http.MethodPost, "/console/v1/agents/acme-bot/kill", tok, v, "")
+	var a agentView
+	_ = json.Unmarshal([]byte(res.body), &a)
+	if res.code != 200 || a.Status != "killed" || a.Version == v || res.etag != a.Version || a.SpendToday.Nanos != 900000000 {
+		t.Fatalf("kill with the read pool closed: %d %s", res.code, res.body)
+	}
+	stale := r.do(http.MethodPost, "/console/v1/agents/acme-bot/resume", tok, v, "")
+	if stale.code != 409 || !strings.Contains(stale.body, `"status":"killed"`) || stale.etag != a.Version {
+		t.Fatalf("stale write with the read pool closed: %d %s", stale.code, stale.body)
+	}
+}
+
+// A refused write is logged, one line, with who, what, which agent and why,
+// and never the body; the audit table only holds committed changes.
+func TestRefusedWritesAreLogged(t *testing.T) {
+	r := newRig(t)
+	body := strings.Replace(goodPolicy, "25.50", "31.17", 1)
+	cases := []struct {
+		name, tok, ifMatch, path, reason string
+	}{
+		{"cross tenant", r.idp.token("acme", "admin"), r.version("globex", "globex-bot"), "/console/v1/policies/agents/globex-bot", "not_found"},
+		{"viewer", r.idp.token("acme", "viewer"), r.version("acme", "acme-bot"), "/console/v1/policies/agents/acme-bot", "role"},
+		{"unknown tenant", r.idp.token("initech", "admin"), "*", "/console/v1/policies/agents/acme-bot", "unknown_tenant"},
+		{"no If-Match", r.idp.token("acme", "operator"), "", "/console/v1/policies/agents/acme-bot", "precondition_required"},
+		{"stale", r.idp.token("acme", "operator"), `"0000000000000000"`, "/console/v1/policies/agents/acme-bot", "version_conflict"},
+	}
+	for _, c := range cases {
+		before := r.log.String()
+		r.do(http.MethodPut, c.path, c.tok, c.ifMatch, body)
+		added := strings.TrimPrefix(r.log.String(), before)
+		lines := strings.Count(added, "write refused")
+		if lines != 1 || !strings.Contains(added, "reason="+c.reason) || !strings.Contains(added, "action=set_policy") ||
+			!strings.Contains(added, "target=") || !strings.Contains(added, "actor=user-") {
+			t.Errorf("%s: %d lines: %s", c.name, lines, added)
+		}
+		if strings.Contains(added, "31.17") {
+			t.Errorf("%s: the log holds the body: %s", c.name, added)
+		}
+	}
+	if n := r.auditRows(""); n != 0 {
+		t.Errorf("%d audit rows for refused writes", n)
+	}
 }

@@ -46,15 +46,28 @@ type mutation func(cur agentState) (agentState, error)
 
 // writeAgent runs one write. allowStar lets If-Match: * through (kill only:
 // an emergency stop must not fail on a stale page).
+//
+// The answer is built inside the transaction, from the committed state: once
+// the commit returns, nothing else can fail, so a client never sees an error
+// for a change that was made.
 func (s *Server) writeAgent(w http.ResponseWriter, r *http.Request, p Principal, action, id string, allowStar bool, m mutation) {
+	refuse := func(status int, code, msg string) {
+		s.logRefusedWrite(p, action, id, code)
+		writeErr(w, status, code, msg)
+	}
 	match := strings.TrimSpace(r.Header.Get("If-Match"))
-	if match == "" {
-		writeErr(w, http.StatusPreconditionRequired, "precondition_required",
+	switch {
+	case match == "":
+		refuse(http.StatusPreconditionRequired, "precondition_required",
 			"send If-Match with the agent's version (its ETag); a write without it could overwrite a change you have not seen")
 		return
-	}
-	if match == "*" && !allowStar {
-		writeErr(w, http.StatusPreconditionRequired, "precondition_required", "If-Match: * is accepted only for kill; send the agent's version")
+	case match == "*" && !allowStar:
+		refuse(http.StatusPreconditionRequired, "precondition_required", "If-Match: * is accepted only for kill; send the agent's version")
+		return
+	case strings.HasPrefix(match, "W/") || strings.Contains(match, ","):
+		// Versions are strong ETags and a write targets one: a weak tag or a
+		// list cannot say which state the change was based on.
+		refuse(http.StatusBadRequest, "bad_if_match", "If-Match must be exactly one version as the API sent it (a strong ETag), not a weak tag or a list")
 		return
 	}
 	ctx, cancel := s.ctx(r)
@@ -62,6 +75,7 @@ func (s *Server) writeAgent(w http.ResponseWriter, r *http.Request, p Principal,
 	reqID := uuid.NewString()
 	w.Header().Set("X-Request-Id", reqID)
 
+	var view agentView // the answer: the agent now (or, on 409, as it is)
 	err := func() error {
 		tx, err := s.wpool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadWrite})
 		if err != nil {
@@ -86,6 +100,9 @@ func (s *Server) writeAgent(w http.ResponseWriter, r *http.Request, p Principal,
 			return err
 		}
 		if match != "*" && match != cur.version() {
+			if v, err := s.agentsOn(ctx, tx, p.Accounts, id); err == nil && len(v) == 1 {
+				view = v[0]
+			}
 			return &apiErr{http.StatusConflict, "version_conflict", "the agent changed since you read it; here is its current state"}
 		}
 		next, err := m(cur)
@@ -115,35 +132,42 @@ func (s *Server) writeAgent(w http.ResponseWriter, r *http.Request, p Principal,
 			reqID, p.Subject, p.Name, p.Tenant, action, id, acct, changed, before, after); err != nil {
 			return err
 		}
+		// The agent as the commit leaves it, read in this transaction.
+		v, err := s.agentsOn(ctx, tx, p.Accounts, id)
+		if err != nil {
+			return err
+		}
+		if len(v) != 1 {
+			return errors.New("console-api: the written agent is not visible in its own transaction")
+		}
+		view = v[0]
 		return tx.Commit(ctx)
 	}()
 
 	var ae *apiErr
 	switch {
-	case errors.As(err, &ae) && ae.code == "version_conflict":
+	case errors.As(err, &ae) && ae.code == "version_conflict" && view.ID != "":
 		// 409 carries the current state and its version, so the console can
 		// show what changed and retry on top of it.
-		cur, gerr := s.agents(ctx, p.Accounts, id)
-		if gerr != nil || len(cur) != 1 {
-			writeErr(w, ae.status, ae.code, ae.msg)
-			return
-		}
-		w.Header().Set("ETag", cur[0].Version)
-		writeJSON(w, http.StatusConflict, map[string]any{"error": ae.code, "message": ae.msg, "current": cur[0]})
+		s.logRefusedWrite(p, action, id, ae.code)
+		w.Header().Set("ETag", view.Version)
+		writeJSON(w, http.StatusConflict, map[string]any{"error": ae.code, "message": ae.msg, "current": view})
 	case errors.As(err, &ae):
-		writeErr(w, ae.status, ae.code, ae.msg)
+		refuse(ae.status, ae.code, ae.msg)
 	case err != nil:
 		s.fail(w, err)
 	default:
 		s.cfg.Log.Info("console-api: write", "action", action, "agent", id, "actor", p.Subject, "tenant", p.Tenant, "request_id", reqID)
-		list, err := s.agents(ctx, p.Accounts, id)
-		if err != nil || len(list) != 1 {
-			s.fail(w, errors.Join(err, errors.New("agent gone after write")))
-			return
-		}
-		w.Header().Set("ETag", list[0].Version)
-		writeJSON(w, http.StatusOK, list[0])
+		w.Header().Set("ETag", view.Version)
+		writeJSON(w, http.StatusOK, view)
 	}
+}
+
+// logRefusedWrite records a write that was not made: one line at Info with
+// who, which action on which agent, and why (never the body). The audit
+// table holds committed changes only; refused attempts are here.
+func (s *Server) logRefusedWrite(p Principal, action, target, reason string) {
+	s.cfg.Log.Info("console-api: write refused", "actor", p.Subject, "tenant", p.Tenant, "action", action, "target", target, "reason", reason)
 }
 
 func (s *Server) handleKill(w http.ResponseWriter, r *http.Request, p Principal) {
@@ -165,11 +189,11 @@ func (s *Server) handleRename(w http.ResponseWriter, r *http.Request, p Principa
 		Name *string `json:"name"`
 	}
 	if err := decodeBody(r, &body); err != nil {
-		writeAPIErr(w, err)
+		s.refusedBody(w, p, "rename", r.PathValue("id"), err)
 		return
 	}
 	if body.Name == nil || !agents.ValidName(*body.Name) {
-		writeErr(w, http.StatusBadRequest, "bad_request", "name is required: 1 to 64 of letters, digits and . _ -")
+		s.refusedBody(w, p, "rename", r.PathValue("id"), bad("name is required: 1 to 64 of letters, digits and . _ -"))
 		return
 	}
 	s.writeAgent(w, r, p, "rename", r.PathValue("id"), false, func(cur agentState) (agentState, error) {
@@ -181,12 +205,12 @@ func (s *Server) handleRename(w http.ResponseWriter, r *http.Request, p Principa
 func (s *Server) handleSetAgentPolicy(w http.ResponseWriter, r *http.Request, p Principal) {
 	var e policyEdit
 	if err := decodeBody(r, &e); err != nil {
-		writeAPIErr(w, err)
+		s.refusedBody(w, p, "set_policy", r.PathValue("id"), err)
 		return
 	}
 	sc, err := e.scope()
 	if err != nil {
-		writeAPIErr(w, err)
+		s.refusedBody(w, p, "set_policy", r.PathValue("id"), err)
 		return
 	}
 	s.writeAgent(w, r, p, "set_policy", r.PathValue("id"), false, func(cur agentState) (agentState, error) {
@@ -195,11 +219,10 @@ func (s *Server) handleSetAgentPolicy(w http.ResponseWriter, r *http.Request, p 
 	})
 }
 
-func writeAPIErr(w http.ResponseWriter, err error) {
-	var ae *apiErr
-	if errors.As(err, &ae) {
-		writeErr(w, ae.status, ae.code, ae.msg)
-		return
-	}
-	writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
+// refusedBody answers a write whose body was refused, and logs the refusal.
+func (s *Server) refusedBody(w http.ResponseWriter, p Principal, action, target string, err error) {
+	ae := &apiErr{http.StatusBadRequest, "bad_request", err.Error()}
+	errors.As(err, &ae)
+	s.logRefusedWrite(p, action, target, ae.code)
+	writeErr(w, ae.status, ae.code, ae.msg)
 }

@@ -15,9 +15,10 @@ info:
     Admin, and act only on the caller's tenant (another tenant's agent is 404).
     Each write needs If-Match with the agent's current `version` (also its
     ETag): without it 428, with an old one 409 and the current state. Kill
-    also accepts `If-Match: *`. Every write that succeeds, even one that
-    changes nothing, appends one audit record (who, tenant, action, target,
-    before and after, request id; the request id is in X-Request-Id).
+    also accepts `If-Match: *`; a weak tag (W/) or a list is 400. Every write
+    that succeeds, even one that changes nothing, appends one audit record
+    (who, tenant, action, target, before and after, request id; the request id
+    is in X-Request-Id). Refused writes are not audited; they are logged.
 
     Money is `{nanos, usd}`: exact nanodollars and a display string.
     Times are RFC 3339, UTC. The routes here and the server's routes are kept
@@ -113,7 +114,7 @@ paths:
   /console/v1/agents/{id}/kill:
     post:
       operationId: killAgent
-      summary: Kill an agent. Its next request is refused, on every rail; calls in flight are cancelled. Killing a killed agent changes nothing.
+      summary: Kill an agent. Its next request is refused, on every rail (a request already past its policy check may still finish). Killing a killed agent changes nothing.
       parameters:
         - {name: id, in: path, required: true, schema: {type: string}}
         - {$ref: "#/components/parameters/IfMatchOrStar"}
