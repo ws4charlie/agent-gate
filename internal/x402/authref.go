@@ -29,10 +29,20 @@ type AuthRef struct {
 	Value       string         `json:"value"` // atomic units
 	ValidBefore int64          `json:"validBefore"`
 	Token       common.Address `json:"token"`
+	// Chain is the CAIP-2 id of the chain the authorization is signed for,
+	// from its EIP-712 domain (eip155:<chain id>). "" in a ref recorded
+	// before it was stored. It is never inferred from Token: one contract
+	// address (Circle's USDC) exists on several chains.
+	Chain string `json:"chain,omitempty"`
 }
 
-func NewAuthRef(a Auth, token common.Address) AuthRef {
-	return AuthRef{From: a.From, Nonce: a.Nonce, Value: a.Value.String(), ValidBefore: a.ValidBefore.Int64(), Token: token}
+// NewAuthRef records an authorization for the domain it is signed in.
+func NewAuthRef(a Auth, dom Domain) AuthRef {
+	r := AuthRef{From: a.From, Nonce: a.Nonce, Value: a.Value.String(), ValidBefore: a.ValidBefore.Int64(), Token: dom.Contract}
+	if dom.ChainID != nil && dom.ChainID.Sign() > 0 {
+		r.Chain = "eip155:" + dom.ChainID.String()
+	}
+	return r
 }
 
 func (r AuthRef) Encode() string { b, _ := json.Marshal(r); return string(b) }

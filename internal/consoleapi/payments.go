@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/ws4charlie/agent-gate/internal/x402"
 )
 
 // Paging and range limits: every query is bounded.
@@ -42,6 +44,12 @@ type paymentView struct {
 	VaultCode    string `json:"vault_code"`
 	TxHash       string `json:"tx_hash"`  // x402: the settlement transaction
 	BankRef      string `json:"bank_ref"` // bank: Mercury's transaction (or request) id
+	// Network is the CAIP-2 chain an x402 payment was signed for, from the
+	// authorization recorded on its hold (null when nothing was signed, for
+	// a payment recorded before the chain was stored, and on the bank rail).
+	// It is never inferred from the token address: Circle's USDC has the
+	// same address on Base Sepolia and on the 31337 stand-in.
+	Network *string `json:"network"`
 }
 
 // Outcome of an x402 request row, from its audit status and Vault outcome.
@@ -67,7 +75,8 @@ var paymentsUnion = `SELECT 'x402:' || e.id AS id, 'x402' AS rail, e.at, e.accou
 		COALESCE(NULLIF(e.vault_payee, ''), d.payee, '') AS payee,
 		COALESCE(d.decision, '') AS decision, COALESCE(d.rule, '') AS rule, COALESCE(d.reason, '') AS reason,
 		COALESCE(e.vault_outcome, '') AS vault_outcome, COALESCE(e.vault_code, '') AS vault_code,
-		e.upstream_id AS tx_hash, '' AS bank_ref
+		e.upstream_id AS tx_hash, '' AS bank_ref,
+		(SELECT h.upstream_id FROM holds h WHERE h.id = NULLIF(e.hold_id, '') AND h.provider = 'x402') AS auth_ref
 	FROM audit_events e
 	LEFT JOIN agents g ON g.id = e.agent_id
 	LEFT JOIN LATERAL (SELECT d.decision, d.rule, d.reason, d.payee, d.amount_nanos FROM policy_decisions d
@@ -77,9 +86,23 @@ var paymentsUnion = `SELECT 'x402:' || e.id AS id, 'x402' AS rail, e.at, e.accou
 	SELECT b.id, 'bank', b.created_at, b.account_id, b.agent_id, COALESCE(g.name, ''), 'mercury/ach', b.state, ` + bankOutcome + `,
 		b.amount_nanos, CASE WHEN b.state IN ('sent', 'settled') THEN b.amount_nanos ELSE 0 END, b.recipient_id,
 		CASE WHEN b.state = 'refused' THEN 'deny' WHEN b.state = 'awaiting_gate_approval' THEN 'approval' ELSE 'allow' END,
-		b.rule, '', '', '', '', COALESCE(NULLIF(b.mercury_txn_id, ''), b.mercury_request_id)
+		b.rule, '', '', '', '', COALESCE(NULLIF(b.mercury_txn_id, ''), b.mercury_request_id), NULL::text
 	FROM bank_payments b LEFT JOIN agents g ON g.id = b.agent_id
 	WHERE b.account_id = ANY($1)`
+
+// refNetwork is the chain an x402 authorization ref names, parsed here and
+// not in SQL: a ref that is not valid JSON, or names no chain, gives null for
+// its row and never fails the list.
+func refNetwork(ref *string) *string {
+	if ref == nil || *ref == "" {
+		return nil
+	}
+	r, err := x402.DecodeAuthRef(*ref)
+	if err != nil || r.Chain == "" {
+		return nil
+	}
+	return &r.Chain
+}
 
 type paymentFilter struct {
 	Rail, Outcome, Agent string
@@ -182,7 +205,7 @@ func (s *Server) handlePayments(w http.ResponseWriter, r *http.Request, p Princi
 	args := []any{p.Accounts, f.From, f.To}
 	arg := func(v any) string { args = append(args, v); return fmt.Sprintf("$%d", len(args)) }
 	q := `SELECT id, rail, at, account_id, agent_id, agent_name, tool, status, outcome, amount, charged, payee,
-		decision, rule, reason, vault_outcome, vault_code, tx_hash, bank_ref
+		decision, rule, reason, vault_outcome, vault_code, tx_hash, bank_ref, auth_ref
 		FROM (` + paymentsUnion + `) p WHERE at >= $2 AND at < $3`
 	if f.Rail != "" {
 		q += ` AND rail = ` + arg(f.Rail)
@@ -206,9 +229,10 @@ func (s *Server) handlePayments(w http.ResponseWriter, r *http.Request, p Princi
 	list, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (paymentView, error) {
 		var v paymentView
 		var amount, charged int64
+		var ref *string
 		err := row.Scan(&v.ID, &v.Rail, &v.At, &v.AccountID, &v.AgentID, &v.AgentName, &v.Tool, &v.Status, &v.Outcome,
-			&amount, &charged, &v.Payee, &v.Decision, &v.Rule, &v.Reason, &v.VaultOutcome, &v.VaultCode, &v.TxHash, &v.BankRef)
-		v.At, v.Amount, v.Charged = v.At.UTC(), dollars(amount), dollars(charged)
+			&amount, &charged, &v.Payee, &v.Decision, &v.Rule, &v.Reason, &v.VaultOutcome, &v.VaultCode, &v.TxHash, &v.BankRef, &ref)
+		v.At, v.Amount, v.Charged, v.Network = v.At.UTC(), dollars(amount), dollars(charged), refNetwork(ref)
 		return v, err
 	})
 	if err != nil {

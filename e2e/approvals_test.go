@@ -52,6 +52,23 @@ func (c *console) decide(id, act, role string) (int, map[string]any) {
 	return resp.StatusCode, m
 }
 
+// payments returns the payment rows the console shows.
+func (c *console) payments() []map[string]any {
+	c.t.Helper()
+	req, _ := http.NewRequest(http.MethodGet, c.base+"/console/v1/payments?rail=x402&outcome=paid", nil)
+	req.Header.Set("Authorization", "Bearer "+c.is.token(c.t, "acme", "viewer"))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Payments []map[string]any `json:"payments"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	return out.Payments
+}
+
 // waits returns the list of waiting approvals the console shows.
 func (c *console) waiting() []map[string]any {
 	c.t.Helper()
@@ -106,6 +123,10 @@ func TestAnvilConsoleAllowReleasesThePayment(t *testing.T) {
 	}
 	if code, _ := r.pay("echo", "appr-1"); code != http.StatusConflict {
 		t.Fatalf("a third call ran again: %d", code)
+	}
+	// G3a: the payment's row names the chain it was signed for: anvil's 31337.
+	if ps := c.payments(); len(ps) == 0 || ps[0]["rail"] != "x402" || ps[0]["network"] != "eip155:31337" || ps[0]["tx_hash"] == "" {
+		t.Fatalf("payment rows: %v", ps)
 	}
 	r.noActiveHolds()
 }
