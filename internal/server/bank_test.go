@@ -62,7 +62,7 @@ func newBankEnvWith(t *testing.T, extra func(*server.Server)) *bankEnv {
 	})
 	b.setScope(func(sc *policy.Scope) {
 		sc.Tools, sc.Payees = []string{server.BankTool}, []string{rcpt}
-		sc.DailyBudget, sc.ApprovalThreshold = 100*usd, 50*usd
+		sc.DailyBudget, sc.ApprovalThreshold = policy.Limit(100*usd), policy.Limit(50*usd)
 	})
 	return b
 }

@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/ws4charlie/agent-gate/internal/money"
 	"github.com/ws4charlie/agent-gate/internal/policy"
 )
 
@@ -67,27 +68,43 @@ func (s *Server) accounts(ctx context.Context, ids []string) ([]account, error) 
 
 // ---- agents ----
 
+// scopeView is an agent's policy. A limit is null for no limit; any value,
+// 0 included, is enforced (0: nothing may be spent).
 type scopeView struct {
 	Models            []string `json:"models"`
 	Tools             []string `json:"tools"`
 	Payees            []string `json:"payees"`
-	DailyBudget       usd      `json:"daily_budget"` // 0: no limit
-	TaskBudget        usd      `json:"task_budget"`
-	VelocityPerMinute usd      `json:"velocity_per_minute"`
-	ApprovalThreshold usd      `json:"approval_threshold"`
+	Assets            []string `json:"assets"` // CAIP-19; empty: any asset
+	DailyBudget       *usd     `json:"daily_budget"`
+	MonthlyBudget     *usd     `json:"monthly_budget"`
+	TaskBudget        *usd     `json:"task_budget"`
+	VelocityPerMinute *usd     `json:"velocity_per_minute"`
+	ApprovalThreshold *usd     `json:"approval_threshold"`
+	MaxPerPayment     *usd     `json:"max_per_payment"`
 	Secrets           string   `json:"secrets"` // confirm | block
 }
 
-func viewScope(sc policy.Scope) scopeView {
-	nn := func(s []string) []string {
-		if s == nil {
-			return []string{}
-		}
-		return s
+func nn(s []string) []string {
+	if s == nil {
+		return []string{}
 	}
-	return scopeView{Models: nn(sc.Models), Tools: nn(sc.Tools), Payees: nn(sc.Payees), Secrets: sc.SecretMode(),
-		DailyBudget: dollars(int64(sc.DailyBudget)), TaskBudget: dollars(int64(sc.TaskBudget)),
-		VelocityPerMinute: dollars(int64(sc.VelocityPerMinute)), ApprovalThreshold: dollars(int64(sc.ApprovalThreshold))}
+	return s
+}
+
+// optDollars is a limit: nil (no limit) is null.
+func optDollars(n *money.Nanos) *usd {
+	if n == nil {
+		return nil
+	}
+	u := dollars(int64(*n))
+	return &u
+}
+
+func viewScope(sc policy.Scope) scopeView {
+	return scopeView{Models: nn(sc.Models), Tools: nn(sc.Tools), Payees: nn(sc.Payees), Assets: nn(sc.Assets), Secrets: sc.SecretMode(),
+		DailyBudget: optDollars(sc.DailyBudget), MonthlyBudget: optDollars(sc.MonthlyBudget), TaskBudget: optDollars(sc.TaskBudget),
+		VelocityPerMinute: optDollars(sc.VelocityPerMinute), ApprovalThreshold: optDollars(sc.ApprovalThreshold),
+		MaxPerPayment: optDollars(sc.MaxPerPayment)}
 }
 
 type agentView struct {
@@ -162,7 +179,7 @@ func (s *Server) agentsOn(ctx context.Context, db querier, accts []string, id st
 		if keyOn {
 			a.APIKey = "on"
 		}
-		if a.Status == string(policy.StatusActive) && sc.DailyBudget > 0 && float64(spent) >= nearLimit*float64(sc.DailyBudget) {
+		if a.Status == string(policy.StatusActive) && sc.DailyBudget != nil && float64(spent) >= nearLimit*float64(*sc.DailyBudget) {
 			a.Status = "near_limit"
 		}
 		if a.Rails == nil {

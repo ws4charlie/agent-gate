@@ -70,12 +70,12 @@ func (r *rig) charge(a agents.Agent, task string, amount money.Nanos) (string, e
 func TestCreateAuthenticateAndStatus(t *testing.T) {
 	r := newRig(t)
 	ctx := context.Background()
-	secret, a := r.agent("bot", policy.Scope{Models: []string{"m"}, DailyBudget: 5})
+	secret, a := r.agent("bot", policy.Scope{Models: []string{"m"}, DailyBudget: policy.Limit(5)})
 	if secret[:3] != "ag_" || len(secret) < 40 {
 		t.Fatalf("secret %q", secret)
 	}
 	got, err := r.st.Authenticate(ctx, secret)
-	if err != nil || got.ID != a.ID || got.AccountID != r.acct || got.Scope.DailyBudget != 5 || got.Status != policy.StatusActive {
+	if err != nil || got.ID != a.ID || got.AccountID != r.acct || *got.Scope.DailyBudget != 5 || got.Status != policy.StatusActive {
 		t.Fatalf("%+v %v", got, err)
 	}
 	if _, err := r.st.Authenticate(ctx, secret+"x"); err != agents.ErrUnauthorized {
@@ -139,16 +139,16 @@ func TestCreateAuthenticateAndStatus(t *testing.T) {
 func TestSetScope(t *testing.T) {
 	r := newRig(t)
 	ctx := context.Background()
-	secret, a := r.agent("bot", policy.Scope{Models: []string{"m"}, DailyBudget: 5})
-	got, err := r.st.SetScope(ctx, "bot", policy.Scope{Models: []string{"m", "n"}, Tools: []string{"t"}, DailyBudget: 9})
-	if err != nil || got.ID != a.ID || got.Scope.DailyBudget != 9 || len(got.Scope.Models) != 2 {
+	secret, a := r.agent("bot", policy.Scope{Models: []string{"m"}, DailyBudget: policy.Limit(5)})
+	got, err := r.st.SetScope(ctx, "bot", policy.Scope{Models: []string{"m", "n"}, Tools: []string{"t"}, DailyBudget: policy.Limit(9)})
+	if err != nil || got.ID != a.ID || *got.Scope.DailyBudget != 9 || len(got.Scope.Models) != 2 {
 		t.Fatalf("%+v %v", got, err)
 	}
 	snap, err := r.st.Snapshot(ctx, a.ID, "")
-	if err != nil || snap.Scope.DailyBudget != 9 || snap.Scope.Tools[0] != "t" {
+	if err != nil || *snap.Scope.DailyBudget != 9 || snap.Scope.Tools[0] != "t" {
 		t.Fatalf("the next request does not see the new scope: %+v %v", snap.Scope, err)
 	}
-	if au, _ := r.st.Authenticate(ctx, secret); au.Scope.DailyBudget != 9 {
+	if au, _ := r.st.Authenticate(ctx, secret); *au.Scope.DailyBudget != 9 {
 		t.Fatalf("authenticate scope %+v", au.Scope)
 	}
 	if _, err := r.st.SetScope(ctx, "nobody", policy.Scope{}); err != agents.ErrNotFound {
@@ -220,7 +220,7 @@ func TestMigrationSeedsAgentsFromAPIKeys(t *testing.T) {
 func TestChargeDailyBudgetRace(t *testing.T) {
 	r := newRig(t)
 	const limit, each, n = 50, 7, 40 // room for 7 of 40
-	_, a := r.agent("racer", policy.Scope{DailyBudget: limit})
+	_, a := r.agent("racer", policy.Scope{DailyBudget: policy.Limit(limit)})
 	holds := make([]string, n)
 	for i := range holds {
 		holds[i] = r.hold(each)
@@ -257,7 +257,7 @@ func TestChargeDailyBudgetRace(t *testing.T) {
 func TestChargeTaskBudgetRace(t *testing.T) {
 	r := newRig(t)
 	const limit, each = 30, 4
-	_, a := r.agent("tasker", policy.Scope{TaskBudget: limit, DailyBudget: 1000})
+	_, a := r.agent("tasker", policy.Scope{TaskBudget: policy.Limit(limit), DailyBudget: policy.Limit(1000)})
 	var ok atomic.Int64
 	var wg sync.WaitGroup
 	for _, task := range []string{"t1", "t2"} {
@@ -306,7 +306,7 @@ func TestChargeTaskBudgetRace(t *testing.T) {
 func TestChargeIsAllOrNothing(t *testing.T) {
 	r := newRig(t)
 	ctx := context.Background()
-	_, a := r.agent("aon", policy.Scope{DailyBudget: 100, TaskBudget: 10})
+	_, a := r.agent("aon", policy.Scope{DailyBudget: policy.Limit(100), TaskBudget: policy.Limit(10)})
 	if rule, err := r.charge(a, "t", 11); err != nil || rule != policy.RuleBudgetTask {
 		t.Fatalf("%s %v", rule, err)
 	}
@@ -314,7 +314,7 @@ func TestChargeIsAllOrNothing(t *testing.T) {
 	if snap.DailySpent != 0 || snap.TaskSpent != 0 || snap.VelocitySpent != 0 {
 		t.Fatalf("a refused charge left %+v", snap)
 	}
-	a.Scope.VelocityPerMinute = 5
+	a.Scope.VelocityPerMinute = policy.Limit(5)
 	if rule, err := r.charge(a, "t", 8); err != nil || rule != policy.RuleVelocity {
 		t.Fatalf("%s %v", rule, err)
 	}
@@ -330,7 +330,7 @@ func TestVelocitySlidingWindow(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now()
 	r.st.SetClock(func() time.Time { return now })
-	_, a := r.agent("fast", policy.Scope{VelocityPerMinute: 10})
+	_, a := r.agent("fast", policy.Scope{VelocityPerMinute: policy.Limit(10)})
 	for i, at := range []time.Duration{0, 20 * time.Second, 40 * time.Second} {
 		now = time.Now().Add(at)
 		_ = i
@@ -352,7 +352,7 @@ func TestVelocitySlidingWindow(t *testing.T) {
 func TestVelocityRace(t *testing.T) {
 	r := newRig(t)
 	const limit, each, n = 20, 3, 30
-	_, a := r.agent("burst", policy.Scope{VelocityPerMinute: limit})
+	_, a := r.agent("burst", policy.Scope{VelocityPerMinute: policy.Limit(limit)})
 	holds := make([]string, n)
 	for i := range holds {
 		holds[i] = r.hold(each)
@@ -382,7 +382,7 @@ func TestVelocityRace(t *testing.T) {
 func TestCloseChargeCorrectsWindowsOnce(t *testing.T) {
 	r := newRig(t)
 	ctx := context.Background()
-	_, a := r.agent("closer", policy.Scope{DailyBudget: 100, TaskBudget: 100, VelocityPerMinute: 100})
+	_, a := r.agent("closer", policy.Scope{DailyBudget: policy.Limit(100), TaskBudget: policy.Limit(100), VelocityPerMinute: policy.Limit(100)})
 	h := r.hold(40)
 	if rule, err := r.st.Charge(ctx, agents.ChargeReq{HoldID: h, AgentID: a.ID, TaskID: "t", Amount: 40, Scope: a.Scope}); rule != "" || err != nil {
 		t.Fatalf("%s %v", rule, err)

@@ -115,9 +115,14 @@ func seed(t *testing.T, pool *pgxpool.Pool) {
 	now := time.Now().UTC()
 	ago := func(s int) time.Time { return now.Add(-time.Duration(s) * time.Second) }
 	day := "day:" + now.Format("2006-01-02")
+	// scope is an agent's scope as stored since migration 0017: no daily
+	// budget (daily 0 here) is an absent field.
 	scope := func(daily int64) string {
-		b, _ := json.Marshal(map[string]any{"models": []string{"*"}, "tools": []string{"echo"}, "payees": []string{},
-			"daily_budget_nanos": daily, "approval_threshold_nanos": 100000000})
+		m := map[string]any{"models": []string{"*"}, "tools": []string{"echo"}, "payees": []string{}, "approval_threshold_nanos": 100000000}
+		if daily != 0 {
+			m["daily_budget_nanos"] = daily
+		}
+		b, _ := json.Marshal(m)
 		return string(b)
 	}
 	exec := func(q string, args ...any) {

@@ -56,17 +56,26 @@ type scopeView struct {
 	Models            []string `json:"models"`
 	Tools             []string `json:"tools"`
 	Payees            []string `json:"payees"`
-	DailyBudget       usd      `json:"daily_budget"`
-	TaskBudget        usd      `json:"task_budget"`
-	VelocityPerMinute usd      `json:"velocity_per_minute"`
-	ApprovalThreshold usd      `json:"approval_threshold"`
+	DailyBudget       *usd     `json:"daily_budget"` // null: no limit; 0 is a limit of zero
+	TaskBudget        *usd     `json:"task_budget"`
+	VelocityPerMinute *usd     `json:"velocity_per_minute"`
+	ApprovalThreshold *usd     `json:"approval_threshold"`
 	Secrets           string   `json:"secrets"` // confirm | block
 }
 
 func viewScope(s policy.Scope) scopeView {
 	return scopeView{Models: nonNil(s.Models), Tools: nonNil(s.Tools), Payees: nonNil(s.Payees), Secrets: s.SecretMode(),
-		DailyBudget: dollars(int64(s.DailyBudget)), TaskBudget: dollars(int64(s.TaskBudget)),
-		VelocityPerMinute: dollars(int64(s.VelocityPerMinute)), ApprovalThreshold: dollars(int64(s.ApprovalThreshold))}
+		DailyBudget: optDollars(s.DailyBudget), TaskBudget: optDollars(s.TaskBudget),
+		VelocityPerMinute: optDollars(s.VelocityPerMinute), ApprovalThreshold: optDollars(s.ApprovalThreshold)}
+}
+
+// optDollars is a limit for the page: nil (no limit) stays null.
+func optDollars(n *money.Nanos) *usd {
+	if n == nil {
+		return nil
+	}
+	u := dollars(int64(*n))
+	return &u
 }
 
 func nonNil(s []string) []string {
@@ -648,7 +657,7 @@ func (e scopeEdit) scope() (policy.Scope, error) {
 	for _, f := range []struct {
 		name string
 		v    string
-		dst  *money.Nanos
+		dst  **money.Nanos
 	}{{"daily budget", e.DailyBudget, &sc.DailyBudget}, {"task budget", e.TaskBudget, &sc.TaskBudget},
 		{"velocity", e.VelocityPerMinute, &sc.VelocityPerMinute}, {"approval threshold", e.ApprovalThreshold, &sc.ApprovalThreshold}} {
 		n, err := parseUSD(f.v)
@@ -665,13 +674,18 @@ func (e scopeEdit) scope() (policy.Scope, error) {
 	return sc, nil
 }
 
-// parseUSD reads a USD amount; empty or 0 is "no limit".
-func parseUSD(v string) (money.Nanos, error) {
+// parseUSD reads a USD limit: empty or "none" is no limit (nil); 0 is a
+// limit of zero, which refuses any spend.
+func parseUSD(v string) (*money.Nanos, error) {
 	v = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(v), "$"))
-	if v == "" {
-		return 0, nil
+	if v == "" || strings.EqualFold(v, "none") {
+		return nil, nil
 	}
-	return money.FromUSD(v)
+	n, err := money.FromUSD(v)
+	if err != nil {
+		return nil, err
+	}
+	return policy.Limit(n), nil
 }
 
 func clean(in []string) []string {

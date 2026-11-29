@@ -178,7 +178,7 @@ func TestMCPOutOfScopeCallNeverReachesUpstream(t *testing.T) {
 // charges nothing, and no budget or velocity limit applies to it.
 func TestMCPFreeToolIsDecidedButNotCharged(t *testing.T) {
 	m := newMCPEnv(t, 10*usd, nil)
-	m.setScope(func(s *policy.Scope) { s.DailyBudget = 1; s.VelocityPerMinute = 1; s.ApprovalThreshold = 1 }) // would stop any priced call
+	m.setScope(func(s *policy.Scope) { s.DailyBudget = policy.Limit(1); s.VelocityPerMinute = policy.Limit(1); s.ApprovalThreshold = policy.Limit(1) }) // would stop any priced call
 	resp, b := m.call("echo", map[string]any{"text": "hi"}, nil)
 	if resp.StatusCode != 200 || !strings.Contains(string(b), `"hi"`) {
 		t.Fatalf("%d %s", resp.StatusCode, b)
@@ -263,7 +263,7 @@ func TestMCPInsufficientFundsAndBudget(t *testing.T) {
 	if err := m.led.Deposit(context.Background(), m.acct, 10*usd, "more", ""); err != nil {
 		t.Fatal(err)
 	}
-	m.setScope(func(s *policy.Scope) { s.DailyBudget = 1_000_000 })
+	m.setScope(func(s *policy.Scope) { s.DailyBudget = policy.Limit(1_000_000) })
 	resp, b = m.call("echo", map[string]any{"text": "x"}, nil)
 	if code, data := rpcErr(t, b); code != mcp.CodePolicyDenied || data["rule"] != policy.RuleBudgetDaily || m.up.ToolCalls() != 0 {
 		t.Fatalf("budget: %d %s", resp.StatusCode, b)
@@ -273,7 +273,7 @@ func TestMCPInsufficientFundsAndBudget(t *testing.T) {
 
 func TestMCPOverThresholdWaitsForApproval(t *testing.T) {
 	m := newMCPEnv(t, 10*usd, map[string]money.Nanos{"echo": 2_000_000})
-	m.setScope(func(s *policy.Scope) { s.ApprovalThreshold = 1_000_000 })
+	m.setScope(func(s *policy.Scope) { s.ApprovalThreshold = policy.Limit(1_000_000) })
 	resp, b := m.call("echo", map[string]any{"text": "x"}, map[string]string{"Idempotency-Key": "ap1"})
 	code, data := rpcErr(t, b)
 	if resp.StatusCode != 200 || code != mcp.CodeApproval || data["approval_id"] == nil {

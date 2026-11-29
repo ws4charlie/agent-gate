@@ -12,6 +12,7 @@ import (
 	"github.com/ws4charlie/agent-gate/internal/approval"
 	"github.com/ws4charlie/agent-gate/internal/db/dbtest"
 	"github.com/ws4charlie/agent-gate/internal/ledger"
+	"github.com/ws4charlie/agent-gate/internal/money"
 	"github.com/ws4charlie/agent-gate/internal/policy"
 )
 
@@ -67,7 +68,8 @@ func TestAgentCreateListRevoke(t *testing.T) {
 	}
 	sc := a.Scope
 	if len(sc.Models) != 2 || sc.Models[0] != "claude-*" || sc.Tools[0] != "echo" || len(sc.Payees) != 1 ||
-		sc.DailyBudget != 5_000_000_000 || sc.TaskBudget != 1_000_000_000 || sc.VelocityPerMinute != 500_000_000 || sc.ApprovalThreshold != 250_000_000 {
+		!isLimit(sc.DailyBudget, 5_000_000_000) || !isLimit(sc.TaskBudget, 1_000_000_000) || !isLimit(sc.VelocityPerMinute, 500_000_000) ||
+		!isLimit(sc.ApprovalThreshold, 250_000_000) || sc.MonthlyBudget != nil || sc.MaxPerPayment != nil {
 		t.Fatalf("scope %+v", sc)
 	}
 	list, err := c.run("agent", "list")
@@ -312,3 +314,6 @@ func TestAgentKeyExpiryAndRotateCLI(t *testing.T) {
 		t.Fatalf("list lacks expired: %s", out)
 	}
 }
+
+// isLimit reports whether l is set to n.
+func isLimit(l *money.Nanos, n money.Nanos) bool { return l != nil && *l == n }

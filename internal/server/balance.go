@@ -48,7 +48,8 @@ func (s *Server) handleBalance(w http.ResponseWriter, r *http.Request) {
 		"available": (bal.Balance - bal.Held).String(), "available_nanos": int64(bal.Balance - bal.Held),
 		"daily_spent": sn.DailySpent.String(), "daily_spent_nanos": int64(sn.DailySpent),
 	}
-	if b := sn.Scope.DailyBudget; b > 0 {
+	if sn.Scope.DailyBudget != nil {
+		b := *sn.Scope.DailyBudget
 		rem := b - sn.DailySpent
 		if rem < 0 {
 			rem = 0

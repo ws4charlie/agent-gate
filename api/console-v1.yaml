@@ -219,6 +219,48 @@ paths:
         "415": {$ref: "#/components/responses/BadRequest"}
         "428": {$ref: "#/components/responses/PreconditionRequired"}
         "503": {$ref: "#/components/responses/ReadOnly"}
+  /console/v1/policies/accounts/{id}:
+    get:
+      operationId: getAccountPolicy
+      summary: An account's policy, applied to every agent of the account on top of the agent's own (the stricter wins). No policy set reads as all null and empty.
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+      responses:
+        "200": {$ref: "#/components/responses/AccountPolicyRead"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+    put:
+      operationId: setAccountPolicy
+      summary: Replace an account's policy. Every agent of the account is judged by it from its next request. Operator or admin; If-Match is the policy's version; one console_audit row per write.
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+        - {$ref: "#/components/parameters/IfMatch"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/AccountPolicyEdit"}
+      responses:
+        "200": {$ref: "#/components/responses/AccountPolicyRead"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409":
+          description: The account policy changed since the version in If-Match; current holds it now.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error, message, current]
+                properties:
+                  error: {type: string, enum: [version_conflict]}
+                  message: {type: string}
+                  current: {$ref: "#/components/schemas/AccountPolicy"}
+        "415": {$ref: "#/components/responses/BadRequest"}
+        "428": {$ref: "#/components/responses/PreconditionRequired"}
+        "503": {$ref: "#/components/responses/ReadOnly"}
   /console/v1/vault/status:
     get:
       operationId: getVaultStatus
@@ -251,6 +293,14 @@ components:
       scheme: bearer
       bearerFormat: JWT
   responses:
+    AccountPolicyRead:
+      description: The account's policy as it is now; its version is also the ETag. A write's request id is in X-Request-Id.
+      headers:
+        ETag: {schema: {type: string}}
+        X-Request-Id: {schema: {type: string}}
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/AccountPolicy"}
     AgentWritten:
       description: Done. The agent as it is now; its new version is also the ETag. The write's request id is in X-Request-Id.
       headers:
@@ -377,18 +427,49 @@ components:
         alerts:
           type: array
           items: {$ref: "#/components/schemas/Alert"}
+    LimitValue:
+      description: A limit. null is no limit; any amount, 0 included, is enforced (0 means nothing may be spent).
+      oneOf:
+        - {$ref: "#/components/schemas/USD"}
+        - {type: "null"}
     Scope:
       type: object
-      required: [models, tools, payees, daily_budget, task_budget, velocity_per_minute, approval_threshold, secrets]
+      required: [models, tools, payees, assets, daily_budget, monthly_budget, task_budget, velocity_per_minute, approval_threshold, max_per_payment, secrets]
       properties:
         models: {type: array, items: {type: string}}
         tools: {type: array, items: {type: string}}
         payees: {type: array, items: {type: string}}
-        daily_budget: {$ref: "#/components/schemas/USD"}
-        task_budget: {$ref: "#/components/schemas/USD"}
-        velocity_per_minute: {$ref: "#/components/schemas/USD"}
-        approval_threshold: {$ref: "#/components/schemas/USD"}
+        assets: {type: array, items: {type: string}, description: "CAIP-19 asset ids a payment may use. Empty: any asset."}
+        daily_budget: {$ref: "#/components/schemas/LimitValue"}
+        monthly_budget: {$ref: "#/components/schemas/LimitValue", description: Per UTC calendar month.}
+        task_budget: {$ref: "#/components/schemas/LimitValue"}
+        velocity_per_minute: {$ref: "#/components/schemas/LimitValue"}
+        approval_threshold: {$ref: "#/components/schemas/LimitValue"}
+        max_per_payment: {$ref: "#/components/schemas/LimitValue", description: The largest single payment on any rail.}
         secrets: {type: string, enum: [confirm, block]}
+    AccountPolicy:
+      type: object
+      description: >-
+        An account's policy. Its daily and monthly budgets count every agent of the account together. Its other limits
+        cap each agent's own (the stricter of the two applies). A non-empty list must also match; an empty list adds no restriction.
+      required: [account_id, account_name, models, tools, payees, assets, daily_budget, monthly_budget, task_budget, velocity_per_minute,
+        approval_threshold, max_per_payment, spend_today, spend_this_month, version]
+      properties:
+        account_id: {type: string}
+        account_name: {type: string}
+        models: {type: array, items: {type: string}}
+        tools: {type: array, items: {type: string}}
+        payees: {type: array, items: {type: string}}
+        assets: {type: array, items: {type: string}}
+        daily_budget: {$ref: "#/components/schemas/LimitValue"}
+        monthly_budget: {$ref: "#/components/schemas/LimitValue"}
+        task_budget: {$ref: "#/components/schemas/LimitValue"}
+        velocity_per_minute: {$ref: "#/components/schemas/LimitValue"}
+        approval_threshold: {$ref: "#/components/schemas/LimitValue"}
+        max_per_payment: {$ref: "#/components/schemas/LimitValue"}
+        spend_today: {$ref: "#/components/schemas/USD"}
+        spend_this_month: {$ref: "#/components/schemas/USD"}
+        version: {type: string, description: "The account policy's version; If-Match for PUT."}
     Agent:
       type: object
       required: [id, name, account_id, status, status_at, spend_today, scope, api_key, key_expires_at, prev_key_until, spiffe_id, rails, version]
@@ -420,7 +501,7 @@ components:
         status: {type: string}
         scope: {$ref: "#/components/schemas/Scope"}
     Limit:
-      description: "An amount in USD as a decimal string above 0 (at most 9 decimals, at most 1000000), or null for no limit. 0 is refused, since Gate cannot yet enforce a zero limit."
+      description: "An amount in USD as a decimal string (at most 9 decimals, at most 1000000), or null for no limit. \"0\" is a limit of zero: nothing may be spent."
       oneOf:
         - {type: string, pattern: "^(0|[1-9][0-9]{0,6})(\\.[0-9]{1,9})?$"}
         - {type: "null"}
@@ -428,12 +509,15 @@ components:
       type: object
       additionalProperties: false
       description: An agent's whole policy; every field is required. Unknown fields are refused.
-      required: [daily_budget, task_budget, velocity_per_minute, approval_threshold, models, tools, payees, secrets]
+      required: [daily_budget, monthly_budget, task_budget, velocity_per_minute, approval_threshold, max_per_payment, models, tools, payees, assets, secrets]
       properties:
         daily_budget: {$ref: "#/components/schemas/Limit"}
+        monthly_budget: {$ref: "#/components/schemas/Limit"}
         task_budget: {$ref: "#/components/schemas/Limit"}
         velocity_per_minute: {$ref: "#/components/schemas/Limit"}
         approval_threshold: {$ref: "#/components/schemas/Limit"}
+        max_per_payment: {$ref: "#/components/schemas/Limit"}
+        assets: {$ref: "#/components/schemas/Assets"}
         models:
           type: array
           maxItems: 64
@@ -450,6 +534,27 @@ components:
           description: EVM addresses in EIP-55 checksummed form, bank recipient ids, or "*".
           items: {type: string, maxLength: 128}
         secrets: {type: string, enum: [confirm, block]}
+    Assets:
+      type: array
+      maxItems: 64
+      description: "On-chain assets a payment may use: CAIP-19 ids eip155:<chain id>/erc20:<0x contract>, or the pair eip155:<chain id>:<0x contract>. Stored and returned as lower-case CAIP-19. Empty: any asset."
+      items: {type: string, maxLength: 128}
+    AccountPolicyEdit:
+      type: object
+      additionalProperties: false
+      description: An account's whole policy; every field is required. Unknown fields are refused. Empty lists add no restriction.
+      required: [daily_budget, monthly_budget, task_budget, velocity_per_minute, approval_threshold, max_per_payment, models, tools, payees, assets]
+      properties:
+        daily_budget: {$ref: "#/components/schemas/Limit"}
+        monthly_budget: {$ref: "#/components/schemas/Limit"}
+        task_budget: {$ref: "#/components/schemas/Limit"}
+        velocity_per_minute: {$ref: "#/components/schemas/Limit"}
+        approval_threshold: {$ref: "#/components/schemas/Limit"}
+        max_per_payment: {$ref: "#/components/schemas/Limit"}
+        models: {type: array, maxItems: 64, items: {type: string, maxLength: 128}}
+        tools: {type: array, maxItems: 128, items: {type: string, maxLength: 128}}
+        payees: {type: array, maxItems: 256, items: {type: string, maxLength: 128}}
+        assets: {$ref: "#/components/schemas/Assets"}
     Payment:
       type: object
       required: [id, rail, at, account_id, agent_id, agent_name, tool, status, outcome, amount, charged, payee, decision, rule, reason, vault_outcome, vault_code, tx_hash, bank_ref]

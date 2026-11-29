@@ -121,7 +121,7 @@ func TestScopeRefusalAndDecisionLog(t *testing.T) {
 func TestDailyBudgetBurnsAndTracksRealCost(t *testing.T) {
 	e := newEnv(t, 10*usd, nil)
 	est := estimate(chatBody("oa/m", false))
-	e.setScope(func(s *policy.Scope) { s.DailyBudget = est * 5 / 2 }) // room for two estimates, not three
+	e.setScope(func(s *policy.Scope) { s.DailyBudget = policy.Limit(est * 5 / 2) }) // room for two estimates, not three
 	e.fake.SetDefault(fakeupstream.Script{InputTokens: 10, OutputTokens: 10, CostUSD: "0.000001"})
 
 	for i := 0; i < 2; i++ {
@@ -135,7 +135,7 @@ func TestDailyBudgetBurnsAndTracksRealCost(t *testing.T) {
 		t.Fatalf("daily spent %d, want the real cost 2000", s.DailySpent)
 	}
 	// Burn it for real: a budget below one estimate refuses.
-	e.setScope(func(s *policy.Scope) { s.DailyBudget = est - 1 })
+	e.setScope(func(s *policy.Scope) { s.DailyBudget = policy.Limit(est - 1) })
 	resp, b := e.do("/v1/chat/completions", chatBody("oa/m", false), nil)
 	if resp.StatusCode != 429 || errCode(jsonBody(t, b)) != policy.RuleBudgetDaily {
 		t.Fatalf("%d %s", resp.StatusCode, b)
@@ -153,7 +153,7 @@ func TestDailyBudgetRaceNeverExceeded(t *testing.T) {
 	e := newEnv(t, 100*usd, nil)
 	est := estimate(chatBody("oa/m", false))
 	const room, n = 6, 40
-	e.setScope(func(s *policy.Scope) { s.DailyBudget = est * room })
+	e.setScope(func(s *policy.Scope) { s.DailyBudget = policy.Limit(est * room) })
 	// Every call is still in flight while the others arrive: nothing frees budget early.
 	e.fake.SetDefault(fakeupstream.Script{Latency: 400 * time.Millisecond, InputTokens: 10, OutputTokens: 10, CostUSD: "0.000001"})
 
@@ -194,7 +194,7 @@ func TestTaskBudgetRaceNeverExceeded(t *testing.T) {
 	e := newEnv(t, 100*usd, nil)
 	est := estimate(chatBody("oa/m", false))
 	const room, n = 4, 24
-	e.setScope(func(s *policy.Scope) { s.TaskBudget = est * room })
+	e.setScope(func(s *policy.Scope) { s.TaskBudget = policy.Limit(est * room) })
 	e.fake.SetDefault(fakeupstream.Script{Latency: 400 * time.Millisecond, InputTokens: 10, OutputTokens: 10, CostUSD: "0.000001"})
 	var ok, over [2]atomic.Int64
 	var wg sync.WaitGroup
@@ -239,7 +239,7 @@ func TestTaskHeaderTooLong(t *testing.T) {
 func TestVelocityTripsAndSlides(t *testing.T) {
 	e := newEnv(t, 10*usd, nil)
 	est := estimate(chatBody("oa/m", false))
-	e.setScope(func(s *policy.Scope) { s.VelocityPerMinute = est * 2 })
+	e.setScope(func(s *policy.Scope) { s.VelocityPerMinute = policy.Limit(est * 2) })
 	now := time.Now()
 	e.srv.Agents.SetClock(func() time.Time { return now })
 	// Settled cost is tiny, so the minute only fills if charges keep their
@@ -270,7 +270,7 @@ func TestVelocityTripsAndSlides(t *testing.T) {
 func TestVelocityRefusalNamesTheRule(t *testing.T) {
 	e := newEnv(t, 10*usd, nil)
 	est := estimate(chatBody("oa/m", false))
-	e.setScope(func(s *policy.Scope) { s.VelocityPerMinute = est - 1 })
+	e.setScope(func(s *policy.Scope) { s.VelocityPerMinute = policy.Limit(est - 1) })
 	resp, b := e.do("/v1/chat/completions", chatBody("oa/m", false), nil)
 	if resp.StatusCode != 429 || errCode(jsonBody(t, b)) != policy.RuleVelocity {
 		t.Fatalf("%d %s", resp.StatusCode, b)
@@ -298,7 +298,7 @@ func (e *env) heldNanos() money.Nanos { return e.balance().Held }
 func TestApprovalQueueAllowThenReplayRunsOnce(t *testing.T) {
 	e := newEnv(t, 10*usd, nil)
 	est := estimate(chatBody("oa/m", false))
-	e.setScope(func(s *policy.Scope) { s.ApprovalThreshold = est - 1 })
+	e.setScope(func(s *policy.Scope) { s.ApprovalThreshold = policy.Limit(est - 1) })
 	hdr := map[string]string{"Idempotency-Key": "big-1"}
 
 	resp, b := e.do("/v1/chat/completions", chatBody("oa/m", false), hdr)
@@ -367,7 +367,7 @@ func TestApprovalQueueAllowThenReplayRunsOnce(t *testing.T) {
 func TestApprovalNeverAuthorizesADifferentRequest(t *testing.T) {
 	e := newEnv(t, 10*usd, nil)
 	est := estimate(chatBody("oa/m", false))
-	e.setScope(func(s *policy.Scope) { s.ApprovalThreshold = est - 1 })
+	e.setScope(func(s *policy.Scope) { s.ApprovalThreshold = policy.Limit(est - 1) })
 	hdr := map[string]string{"Idempotency-Key": "big-2"}
 	_, b := e.do("/v1/chat/completions", chatBody("oa/m", false), hdr)
 	id := jsonBody(t, b)["approval_id"].(string)
@@ -411,7 +411,7 @@ func TestApprovalNeverAuthorizesADifferentRequest(t *testing.T) {
 func TestApprovalReplayRaceRunsOnce(t *testing.T) {
 	e := newEnv(t, 10*usd, nil)
 	est := estimate(chatBody("oa/m", false))
-	e.setScope(func(s *policy.Scope) { s.ApprovalThreshold = est - 1 })
+	e.setScope(func(s *policy.Scope) { s.ApprovalThreshold = policy.Limit(est - 1) })
 	hdr := map[string]string{"Idempotency-Key": "big-3"}
 	_, b := e.do("/v1/chat/completions", chatBody("oa/m", false), hdr)
 	id := jsonBody(t, b)["approval_id"].(string)
@@ -446,7 +446,7 @@ func TestApprovalReplayRaceRunsOnce(t *testing.T) {
 func TestApprovalDenyReleasesHold(t *testing.T) {
 	e := newEnv(t, 10*usd, nil)
 	est := estimate(chatBody("oa/m", false))
-	e.setScope(func(s *policy.Scope) { s.ApprovalThreshold = est - 1 })
+	e.setScope(func(s *policy.Scope) { s.ApprovalThreshold = policy.Limit(est - 1) })
 	hdr := map[string]string{"Idempotency-Key": "big-4"}
 	_, b := e.do("/v1/chat/completions", chatBody("oa/m", false), hdr)
 	id := jsonBody(t, b)["approval_id"].(string)
@@ -479,7 +479,7 @@ func TestApprovalDenyReleasesHold(t *testing.T) {
 func TestApprovalExpires(t *testing.T) {
 	e := newEnv(t, 10*usd, func(s *server.Server) { s.ApprovalTTL = 300 * time.Millisecond })
 	est := estimate(chatBody("oa/m", false))
-	e.setScope(func(s *policy.Scope) { s.ApprovalThreshold = est - 1 })
+	e.setScope(func(s *policy.Scope) { s.ApprovalThreshold = policy.Limit(est - 1) })
 
 	_, b := e.do("/v1/chat/completions", chatBody("oa/m", false), map[string]string{"Idempotency-Key": "exp-1"})
 	id1 := jsonBody(t, b)["approval_id"].(string)
@@ -519,7 +519,7 @@ func TestApprovalExpires(t *testing.T) {
 func TestApprovalSweepReleasesHolds(t *testing.T) {
 	e := newEnv(t, 10*usd, func(s *server.Server) { s.ApprovalTTL = 100 * time.Millisecond })
 	est := estimate(chatBody("oa/m", false))
-	e.setScope(func(s *policy.Scope) { s.ApprovalThreshold = est - 1 })
+	e.setScope(func(s *policy.Scope) { s.ApprovalThreshold = policy.Limit(est - 1) })
 	e.do("/v1/chat/completions", chatBody("oa/m", false), map[string]string{"Idempotency-Key": "sw-1"})
 	time.Sleep(150 * time.Millisecond)
 	n, err := e.srv.Approvals.Sweep(context.Background())
@@ -534,14 +534,14 @@ func TestApprovalSweepReleasesHolds(t *testing.T) {
 func TestApprovedRequestStillMeetsTheBudget(t *testing.T) {
 	e := newEnv(t, 10*usd, nil)
 	est := estimate(chatBody("oa/m", false))
-	e.setScope(func(s *policy.Scope) { s.ApprovalThreshold = est - 1; s.DailyBudget = est * 3 })
+	e.setScope(func(s *policy.Scope) { s.ApprovalThreshold = policy.Limit(est - 1); s.DailyBudget = policy.Limit(est * 3) })
 	hdr := map[string]string{"Idempotency-Key": "big-5"}
 	_, b := e.do("/v1/chat/completions", chatBody("oa/m", false), hdr)
 	id := jsonBody(t, b)["approval_id"].(string)
 	if _, err := e.srv.Approvals.Allow(context.Background(), id, "alice"); err != nil {
 		t.Fatal(err)
 	}
-	e.setScope(func(s *policy.Scope) { s.ApprovalThreshold = est - 1; s.DailyBudget = est - 1 }) // the limit shrank
+	e.setScope(func(s *policy.Scope) { s.ApprovalThreshold = policy.Limit(est - 1); s.DailyBudget = policy.Limit(est - 1) }) // the limit shrank
 	resp, b := e.do("/v1/chat/completions", chatBody("oa/m", false), hdr)
 	if resp.StatusCode != 429 || errCode(jsonBody(t, b)) != policy.RuleBudgetDaily {
 		t.Fatalf("%d %s", resp.StatusCode, b)
@@ -556,7 +556,7 @@ func TestApprovedRequestStillMeetsTheBudget(t *testing.T) {
 func TestNoHTTPRouteToApprove(t *testing.T) {
 	e := newEnv(t, 10*usd, nil)
 	est := estimate(chatBody("oa/m", false))
-	e.setScope(func(s *policy.Scope) { s.ApprovalThreshold = est - 1 })
+	e.setScope(func(s *policy.Scope) { s.ApprovalThreshold = policy.Limit(est - 1) })
 	_, b := e.do("/v1/chat/completions", chatBody("oa/m", false), map[string]string{"Idempotency-Key": "self-1"})
 	id := jsonBody(t, b)["approval_id"].(string)
 	for _, path := range []string{"/v1/approvals/" + id + "/allow", "/v1/approvals/" + id, "/v1/approvals", "/approve/" + id, "/v1/agents"} {
@@ -602,7 +602,7 @@ func TestKillMidStream_I12(t *testing.T) {
 	e := newEnv(t, 10*usd, nil)
 	e.watchKills()
 	est := estimate(chatBody("oa/m", true))
-	e.setScope(func(s *policy.Scope) { s.DailyBudget = est * 10 })
+	e.setScope(func(s *policy.Scope) { s.DailyBudget = policy.Limit(est * 10) })
 	// ~10s of slow output if nobody stops it.
 	e.fake.SetDefault(fakeupstream.Script{Chunks: 200, ChunkBytes: 40, ChunkDelay: 50 * time.Millisecond, NoUsage: true})
 
@@ -778,7 +778,7 @@ func TestReconcilerClosesBudgetCharge(t *testing.T) {
 	e := newEnv(t, 10*usd, nil)
 	ctx := context.Background()
 	est := estimate(chatBody("oa/m", false))
-	e.setScope(func(s *policy.Scope) { s.DailyBudget = est * 4 })
+	e.setScope(func(s *policy.Scope) { s.DailyBudget = policy.Limit(est * 4) })
 	aid := e.agentID()
 	snap := e.snapshot("")
 

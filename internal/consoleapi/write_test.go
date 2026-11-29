@@ -3,6 +3,7 @@ package consoleapi
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -82,7 +83,8 @@ func (r *rig) agentRow(id string) (name, status string, scope map[string]any) {
 	return
 }
 
-const goodPolicy = `{"daily_budget":"25.50","task_budget":null,"velocity_per_minute":"1","approval_threshold":"2.00",
+const goodPolicy = `{"daily_budget":"25.50","monthly_budget":null,"task_budget":null,"velocity_per_minute":"1","approval_threshold":"2.00",
+	"max_per_payment":"5","assets":["eip155:31337/erc20:0x5FbDB2315678afecb367f032d93F642f64180aa3"],
 	"models":["claude-sonnet-5-5","openai/*"],"tools":["echo","premium"],
 	"payees":["0x70997970C51812dc3A010C7d01b50e0d17dc79C8","rcp_northwind"],"secrets":"block"}`
 
@@ -266,15 +268,25 @@ func TestPolicyValidation(t *testing.T) {
 	}{
 		{"good", goodPolicy, 200, ""},
 		{"null means no limit", set("daily_budget", "null"), 200, ""},
-		{"zero is refused, never unlimited", set("daily_budget", `"0"`), 400, "0 is not accepted"},
-		{"zero with decimals", set("approval_threshold", `"0.00"`), 400, "0 is not accepted"},
+		{"zero is a real zero", set("daily_budget", `"0"`), 200, ""},
+		{"zero with decimals", set("approval_threshold", `"0.00"`), 200, ""},
+		{"zero max per payment", set("max_per_payment", `"0"`), 200, ""},
+		{"monthly budget", set("monthly_budget", `"100"`), 200, ""},
+		{"monthly missing", set("monthly_budget", "<missing>"), 400, "required"},
+		{"max per payment missing", set("max_per_payment", "<missing>"), 400, "required"},
+		{"assets missing", set("assets", "<missing>"), 400, "required"},
+		{"assets empty means any", set("assets", `[]`), 200, ""},
+		{"asset pair form", set("assets", `["eip155:84532:0x036CbD53842c5426634e7929541eC2318f3dCF7e"]`), 200, ""},
+		{"asset not CAIP-19", set("assets", `["usdc"]`), 400, "not an asset"},
+		{"asset wildcard", set("assets", `["*"]`), 400, "not an asset"},
+		{"asset bad contract", set("assets", `["eip155:31337/erc20:0x1234"]`), 400, "not an asset"},
 		{"negative", set("daily_budget", `"-5"`), 400, "non-negative"},
 		{"a number, not a string", set("daily_budget", "25"), 400, "decimal string"},
 		{"too many decimals", set("daily_budget", `"1.0000000001"`), 400, "decimal"},
 		{"over the cap", set("daily_budget", `"2000000"`), 400, "over"},
 		{"exponent", set("daily_budget", `"1e3"`), 400, "decimal"},
 		{"missing field", set("task_budget", "<missing>"), 400, "required"},
-		{"unknown field", set("monthly_budget", `"10"`), 400, "unknown field"},
+		{"unknown field", set("weekly_budget", `"10"`), 400, "unknown field"},
 		{"lowercase EVM address", set("payees", `["0x70997970c51812dc3a010c7d01b50e0d17dc79c8"]`), 400, "EIP-55"},
 		{"bad EIP-55 checksum", set("payees", `["0x70997970C51812dc3a010C7d01b50e0d17dc79C8"]`), 400, "EIP-55"},
 		{"short address", set("payees", `["0x1234"]`), 400, "EVM address"},
@@ -294,7 +306,8 @@ func TestPolicyValidation(t *testing.T) {
 		}
 	}
 	_, _, scope := r.agentRow("acme-bot")
-	if scope["daily_budget_nanos"] != float64(25_500_000_000) {
+	if scope["daily_budget_nanos"] != float64(25_500_000_000) || scope["max_per_payment_nanos"] != float64(5_000_000_000) ||
+		fmt.Sprint(scope["assets"]) != "[eip155:31337/erc20:0x5fbdb2315678afecb367f032d93f642f64180aa3]" || scope["monthly_budget_nanos"] != nil {
 		t.Errorf("stored scope after the last good write: %v", scope)
 	}
 	// Wrong content type.
@@ -348,7 +361,8 @@ func TestWritesAreAudited(t *testing.T) {
 			return x.Action == "rename" && x.Before.Name == "acme-bot" && x.After.Name == "acme-buyer"
 		}},
 		{http.MethodPut, "/console/v1/policies/agents/acme-bot", goodPolicy, func(x row) bool {
-			return x.Action == "set_policy" && x.Before.Scope.DailyBudget == 1_000_000_000 && x.After.Scope.DailyBudget == 25_500_000_000 &&
+			return x.Action == "set_policy" && x.Before.Scope.DailyBudget != nil && *x.Before.Scope.DailyBudget == 1_000_000_000 &&
+				x.After.Scope.DailyBudget != nil && *x.After.Scope.DailyBudget == 25_500_000_000 &&
 				x.After.Scope.Secrets == "block" && len(x.After.Scope.Payees) == 2
 		}},
 	}

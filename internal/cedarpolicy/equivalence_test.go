@@ -55,8 +55,9 @@ func TestEquivalenceProperty(t *testing.T) {
 		statuses[c.Snap.Status] = true
 	}
 	for _, r := range []string{policy.RuleAllow, policy.RuleKilled, policy.RuleRevoked, policy.RuleInvalid,
-		policy.RuleScopeModel, policy.RuleScopeTool, policy.RuleScopePayee, policy.RuleBudgetDaily,
-		policy.RuleRegistryUnapproved, policy.RuleBudgetTask, policy.RuleVelocity, policy.RuleApprovalThreshold} {
+		policy.RuleScopeModel, policy.RuleScopeTool, policy.RuleScopePayee, policy.RuleAssetNotAllowed, policy.RuleBudgetDaily,
+		policy.RuleRegistryUnapproved, policy.RuleMaxPerPayment, policy.RuleBudgetTask, policy.RuleVelocity,
+		policy.RuleBudgetMonthly, policy.RuleAccountDaily, policy.RuleAccountMonthly, policy.RuleApprovalThreshold} {
 		if seen[r] < 5 {
 			t.Errorf("generator reached rule %s only %d times", r, seen[r])
 		}

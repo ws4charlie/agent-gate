@@ -180,7 +180,7 @@ func newRig(t *testing.T) *rig {
 	}
 	// The agent behind the key may pay the one payee, up to $0.30 a day.
 	sc := policy.DefaultScope()
-	sc.Payees, sc.DailyBudget = []string{r.payTo.Hex()}, usd*3/10
+	sc.Payees, sc.DailyBudget = []string{r.payTo.Hex()}, policy.Limit(usd*3/10)
 	b, _ := json.Marshal(sc)
 	if _, err := r.pool.Exec(ctx, `UPDATE agents SET scope=$1 WHERE account_id=$2`, b, r.acct); err != nil {
 		t.Fatal(err)

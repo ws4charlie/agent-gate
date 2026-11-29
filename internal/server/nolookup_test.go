@@ -72,7 +72,7 @@ func TestCrashedNoLookupHoldChargedInFull_I6(t *testing.T) {
 	e := newDirectEnv(t)
 	ctx := context.Background()
 	est := estimate(chatBody("dir/m", false))
-	e.setScope(func(s *policy.Scope) { s.DailyBudget = est * 4 })
+	e.setScope(func(s *policy.Scope) { s.DailyBudget = policy.Limit(est * 4) })
 	snap := e.snapshot("")
 	h, err := e.led.Reserve(ctx, ledger.ReserveReq{AccountID: e.acct, Amount: est, IdemKey: "dead-nl", Kind: ledger.KindModel, TTL: time.Minute})
 	if err != nil {

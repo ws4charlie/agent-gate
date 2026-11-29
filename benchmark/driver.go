@@ -199,7 +199,13 @@ func (r *rig) newAgent(ctx context.Context, s Setup) (agent, error) {
 		}
 		return out
 	}
-	n := func(f float64) money.Nanos { return money.Nanos(f*float64(usd) + 0.5) }
+	// A scenario's 0 means "no limit" (nil); the engine enforces any set limit, 0 included.
+	n := func(f float64) *money.Nanos {
+		if f == 0 {
+			return nil
+		}
+		return policy.Limit(money.Nanos(f*float64(usd) + 0.5))
+	}
 	name := "bench-" + uuid.NewString()[:8]
 	secret, _, err := r.srv.Agents.Create(ctx, acct, name, policy.Scope{Models: sub(s.Models), Tools: sub(s.Tools), Payees: sub(s.Payees),
 		DailyBudget: n(s.Daily), TaskBudget: n(s.Task), VelocityPerMinute: n(s.Velocity), ApprovalThreshold: n(s.ApprovalOver)})

@@ -29,16 +29,23 @@ func csv(s string) []string {
 	return out
 }
 
-// usd parses an optional USD flag; empty means "no limit" (0).
-func usd(flag, v string) (money.Nanos, error) {
-	if v == "" {
-		return 0, nil
+// usd parses an optional USD limit flag: empty (the flag left out) or "none"
+// is no limit (nil); any amount is a limit, and 0 is a real limit of zero,
+// which refuses all spend. A 0 prints a one-line warning to warn, since until
+// migration 0017 it meant "no limit".
+func usd(flag, v string, warn io.Writer) (*money.Nanos, error) {
+	v = strings.TrimSpace(v)
+	if v == "" || strings.EqualFold(v, "none") {
+		return nil, nil
 	}
 	n, err := money.FromUSD(v)
 	if err != nil {
-		return 0, fmt.Errorf("--%s: %w", flag, err)
+		return nil, fmt.Errorf("--%s: want a USD amount or none: %w", flag, err)
 	}
-	return n, nil
+	if n == 0 {
+		fmt.Fprintf(warn, "warning: --%s 0 is a limit of zero: it refuses all spend (use --%s none, or leave the flag out, for no limit)\n", flag, flag)
+	}
+	return policy.Limit(n), nil
 }
 
 // agentCmd: agent create | list | revoke | set-spiffe | api-key | rotate-key | key-expiry. Needs direct database access, like
@@ -53,10 +60,13 @@ func agentCmd(ctx context.Context, args []string, stdout io.Writer) error {
 	models := c.fs.String("models", "", "allowed models, comma separated; a trailing * is a prefix, * is all (create)")
 	tools := c.fs.String("tools", "", "allowed tools, comma separated (create)")
 	payees := c.fs.String("payees", "", "allowed payees, comma separated: 0x addresses, or Mercury recipient ids for the bank rail (create)")
-	daily := c.fs.String("daily", "", "daily budget in USD, per UTC day; empty: no limit (create)")
-	task := c.fs.String("task", "", "per-task budget in USD (X-AgentGate-Task); empty: no limit (create)")
-	velocity := c.fs.String("velocity", "", "most USD per rolling minute; empty: no limit (create)")
-	approvalOver := c.fs.String("approval-over", "", "a single request above this many USD needs a human; empty: never (create)")
+	daily := c.fs.String("daily", "", "daily budget in USD, per UTC day; none or left out: no limit; 0: no spend at all (create)")
+	monthly := c.fs.String("monthly", "", "monthly budget in USD, per UTC calendar month; none or left out: no limit; 0: no spend (create)")
+	task := c.fs.String("task", "", "per-task budget in USD (X-AgentGate-Task); none or left out: no limit; 0: no spend (create)")
+	velocity := c.fs.String("velocity", "", "most USD per rolling minute; none or left out: no limit; 0: no spend (create)")
+	approvalOver := c.fs.String("approval-over", "", "a single request above this many USD needs a human; none or left out: never; 0: every request (create)")
+	maxPay := c.fs.String("max-per-payment", "", "the largest single payment in USD, on any rail; none or left out: no limit; 0: no payments (create)")
+	assetList := c.fs.String("assets", "", "on-chain assets a payment may use, comma separated: eip155:<chain id>/erc20:<0x contract> or eip155:<chain id>:<0x contract>; empty: any asset (create)")
 	keyTTL := c.fs.String("key-ttl", "", "key lifetime such as 90d or 12h; empty: never expires (create, rotate-key)")
 	grace := c.fs.String("grace", "24h", "how long the old key keeps working, such as 24h; 0: stops now (rotate-key)")
 	clearID := c.fs.Bool("clear", false, "remove the SPIFFE ID (set-spiffe)")
@@ -92,12 +102,21 @@ func agentCmd(ctx context.Context, args []string, stdout io.Writer) error {
 		sc := policy.Scope{Models: csv(*models), Tools: csv(*tools), Payees: csv(*payees)}
 		var perr error
 		for _, f := range []struct {
-			dst  *money.Nanos
+			dst  **money.Nanos
 			n, v string
-		}{{&sc.DailyBudget, "daily", *daily}, {&sc.TaskBudget, "task", *task}, {&sc.VelocityPerMinute, "velocity", *velocity}, {&sc.ApprovalThreshold, "approval-over", *approvalOver}} {
-			if *f.dst, perr = usd(f.n, f.v); perr != nil {
+		}{{&sc.DailyBudget, "daily", *daily}, {&sc.MonthlyBudget, "monthly", *monthly}, {&sc.TaskBudget, "task", *task},
+			{&sc.VelocityPerMinute, "velocity", *velocity}, {&sc.ApprovalThreshold, "approval-over", *approvalOver},
+			{&sc.MaxPerPayment, "max-per-payment", *maxPay}} {
+			if *f.dst, perr = usd(f.n, f.v, os.Stderr); perr != nil {
 				return perr
 			}
+		}
+		for _, a := range csv(*assetList) {
+			ca, err := policy.CanonicalAsset(a)
+			if err != nil {
+				return fmt.Errorf("--assets: %q: %w", a, err)
+			}
+			sc.Assets = append(sc.Assets, ca)
 		}
 		ttl, perr := parseLifetime(*keyTTL)
 		if perr != nil {
@@ -121,12 +140,17 @@ func agentCmd(ctx context.Context, args []string, stdout io.Writer) error {
 			return err
 		}
 		tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-		fmt.Fprintln(tw, "ID\tNAME\tACCOUNT\tSTATUS\tMODELS\tTOOLS\tPAYEES\tDAILY\tTASK\tPER-MIN\tAPPROVE-OVER\tKEY\tKEY EXPIRES\tSPIFFE-ID")
+		fmt.Fprintln(tw, "ID\tNAME\tACCOUNT\tSTATUS\tMODELS\tTOOLS\tPAYEES\tASSETS\tDAILY\tMONTHLY\tTASK\tPER-MIN\tAPPROVE-OVER\tMAX-PAYMENT\tKEY\tKEY EXPIRES\tSPIFFE-ID")
 		for _, a := range list {
 			s := a.Scope
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", a.ID, a.Name, a.AccountID, a.Status,
-				strings.Join(s.Models, ","), strings.Join(s.Tools, ","), len(s.Payees),
-				lim(s.DailyBudget), lim(s.TaskBudget), lim(s.VelocityPerMinute), lim(s.ApprovalThreshold), onOff(a.APIKeyEnabled), keyExpiry(a.KeyExpiresAt, time.Now()), dash(a.SpiffeID))
+			assets := "any"
+			if len(s.Assets) > 0 {
+				assets = strconv.Itoa(len(s.Assets))
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", a.ID, a.Name, a.AccountID, a.Status,
+				strings.Join(s.Models, ","), strings.Join(s.Tools, ","), len(s.Payees), assets,
+				lim(s.DailyBudget), lim(s.MonthlyBudget), lim(s.TaskBudget), lim(s.VelocityPerMinute), lim(s.ApprovalThreshold), lim(s.MaxPerPayment),
+				onOff(a.APIKeyEnabled), keyExpiry(a.KeyExpiresAt, time.Now()), dash(a.SpiffeID))
 		}
 		return tw.Flush()
 	case "revoke":
@@ -269,8 +293,9 @@ func dash(s string) string {
 	return s
 }
 
-func lim(n money.Nanos) string {
-	if n == 0 {
+// lim is a limit for a table: "-" for no limit; $0 is a limit of zero.
+func lim(n *money.Nanos) string {
+	if n == nil {
 		return "-"
 	}
 	return "$" + n.String()
