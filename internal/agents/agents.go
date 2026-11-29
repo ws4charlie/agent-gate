@@ -572,6 +572,9 @@ type ChargeReq struct {
 	Account policy.AccountPolicy // the account's limits to enforce
 }
 
+// Charge first re-reads the agent's status: a killed or revoked agent is
+// refused (agent_killed, agent_revoked) and nothing is counted.
+//
 // Charge counts Amount against the velocity minute, the agent's task, day and
 // month windows and the account's day and month windows, all or none, and
 // returns "" on success or the rule id that refused, in the engine's order
@@ -596,11 +599,22 @@ func (s *Store) Charge(ctx context.Context, c ChargeReq) (string, error) {
 	}
 	defer tx.Rollback(ctx)
 
-	// The account is the agent's own, read here so a caller cannot count a
-	// charge against another account.
-	var acct string
-	if err := tx.QueryRow(ctx, `SELECT account_id FROM agents WHERE id=$1`, c.AgentID).Scan(&acct); err != nil {
+	// The agent as it is now, its row locked (FOR SHARE) until this
+	// transaction ends. A kill or revoke that committed after the request's
+	// snapshot refuses the charge here, before any window is touched (I12);
+	// one that comes later waits for this commit, and the gateway's kill
+	// watch then cancels the call. The account is the agent's own, read here
+	// so a caller cannot count a charge against another account.
+	var acct, status string
+	if err := tx.QueryRow(ctx, `SELECT account_id, status FROM agents WHERE id=$1 FOR SHARE`, c.AgentID).Scan(&acct, &status); err != nil {
 		return "", fmt.Errorf("charge: agent %s: %w", c.AgentID, err)
+	}
+	switch policy.Status(status) {
+	case policy.StatusActive:
+	case policy.StatusKilled:
+		return policy.RuleKilled, nil
+	default:
+		return policy.RuleRevoked, nil
 	}
 	vel := policy.EffectiveVelocity(c.Scope, c.Account)
 	if vel != nil {
