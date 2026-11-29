@@ -56,17 +56,26 @@ type scopeView struct {
 	Models            []string `json:"models"`
 	Tools             []string `json:"tools"`
 	Payees            []string `json:"payees"`
-	DailyBudget       usd      `json:"daily_budget"`
-	TaskBudget        usd      `json:"task_budget"`
-	VelocityPerMinute usd      `json:"velocity_per_minute"`
-	ApprovalThreshold usd      `json:"approval_threshold"`
+	DailyBudget       *usd     `json:"daily_budget"` // null: no limit; 0 is a limit of zero
+	TaskBudget        *usd     `json:"task_budget"`
+	VelocityPerMinute *usd     `json:"velocity_per_minute"`
+	ApprovalThreshold *usd     `json:"approval_threshold"`
 	Secrets           string   `json:"secrets"` // confirm | block
 }
 
 func viewScope(s policy.Scope) scopeView {
 	return scopeView{Models: nonNil(s.Models), Tools: nonNil(s.Tools), Payees: nonNil(s.Payees), Secrets: s.SecretMode(),
-		DailyBudget: dollars(int64(s.DailyBudget)), TaskBudget: dollars(int64(s.TaskBudget)),
-		VelocityPerMinute: dollars(int64(s.VelocityPerMinute)), ApprovalThreshold: dollars(int64(s.ApprovalThreshold))}
+		DailyBudget: optDollars(s.DailyBudget), TaskBudget: optDollars(s.TaskBudget),
+		VelocityPerMinute: optDollars(s.VelocityPerMinute), ApprovalThreshold: optDollars(s.ApprovalThreshold)}
+}
+
+// optDollars is a limit for the page: nil (no limit) stays null.
+func optDollars(n *money.Nanos) *usd {
+	if n == nil {
+		return nil
+	}
+	u := dollars(int64(*n))
+	return &u
 }
 
 func nonNil(s []string) []string {
@@ -636,42 +645,52 @@ type scopeEdit struct {
 	Secrets           string   `json:"secrets"` // confirm (default) or block
 }
 
-func (e scopeEdit) scope() (policy.Scope, error) {
-	sc := policy.Scope{Models: clean(e.Models), Tools: clean(e.Tools), Payees: clean(e.Payees)}
+// apply writes the fields this form carries (models, tools, payees, the
+// daily, task and per-minute limits, the approval threshold and secrets) onto
+// the stored scope. Every other field, such as the monthly budget, the
+// per-payment maximum and the asset list that this page cannot show, stays as
+// it is. Nothing is changed unless every field is valid.
+func (e scopeEdit) apply(sc *policy.Scope) error {
+	var secrets string
 	switch e.Secrets {
 	case "", policy.SecretsConfirm:
 	case policy.SecretsBlock:
-		sc.Secrets = policy.SecretsBlock
+		secrets = policy.SecretsBlock
 	default:
-		return sc, fmt.Errorf("%w: secrets must be confirm or block", errInvalid)
+		return fmt.Errorf("%w: secrets must be confirm or block", errInvalid)
 	}
-	for _, f := range []struct {
-		name string
-		v    string
-		dst  *money.Nanos
-	}{{"daily budget", e.DailyBudget, &sc.DailyBudget}, {"task budget", e.TaskBudget, &sc.TaskBudget},
-		{"velocity", e.VelocityPerMinute, &sc.VelocityPerMinute}, {"approval threshold", e.ApprovalThreshold, &sc.ApprovalThreshold}} {
+	var lim [4]*money.Nanos
+	for i, f := range []struct{ name, v string }{{"daily budget", e.DailyBudget}, {"task budget", e.TaskBudget},
+		{"velocity", e.VelocityPerMinute}, {"approval threshold", e.ApprovalThreshold}} {
 		n, err := parseUSD(f.v)
 		if err != nil {
-			return sc, fmt.Errorf("%w: %s: %v", errInvalid, f.name, err)
+			return fmt.Errorf("%w: %s: %v", errInvalid, f.name, err)
 		}
-		*f.dst = n
+		lim[i] = n
 	}
-	for _, p := range sc.Payees {
+	payees := clean(e.Payees)
+	for _, p := range payees {
 		if !payeeRe.MatchString(p) {
-			return sc, fmt.Errorf("%w: payee %q is not a 0x address", errInvalid, p)
+			return fmt.Errorf("%w: payee %q is not a 0x address", errInvalid, p)
 		}
 	}
-	return sc, nil
+	sc.Models, sc.Tools, sc.Payees, sc.Secrets = clean(e.Models), clean(e.Tools), payees, secrets
+	sc.DailyBudget, sc.TaskBudget, sc.VelocityPerMinute, sc.ApprovalThreshold = lim[0], lim[1], lim[2], lim[3]
+	return nil
 }
 
-// parseUSD reads a USD amount; empty or 0 is "no limit".
-func parseUSD(v string) (money.Nanos, error) {
+// parseUSD reads a USD limit: empty or "none" is no limit (nil); 0 is a
+// limit of zero, which refuses any spend.
+func parseUSD(v string) (*money.Nanos, error) {
 	v = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(v), "$"))
-	if v == "" {
-		return 0, nil
+	if v == "" || strings.EqualFold(v, "none") {
+		return nil, nil
 	}
-	return money.FromUSD(v)
+	n, err := money.FromUSD(v)
+	if err != nil {
+		return nil, err
+	}
+	return policy.Limit(n), nil
 }
 
 func clean(in []string) []string {
@@ -692,12 +711,9 @@ func (s *Server) handleSetScope(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	sc, err := e.scope()
-	if err != nil {
-		writeErr(w, statusFor(err), err)
-		return
-	}
-	a, err := s.agents.SetScope(r.Context(), r.PathValue("ref"), sc)
+	// Read, apply and write in one transaction: the fields this page does not
+	// carry stay as stored.
+	a, err := s.agents.EditScope(r.Context(), r.PathValue("ref"), e.apply)
 	if err != nil {
 		writeErr(w, statusFor(err), err)
 		return

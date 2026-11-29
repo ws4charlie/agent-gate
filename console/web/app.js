@@ -268,8 +268,10 @@ function drawAgentsTab(o) {
 function setHTML(el, html) { if (el.dataset.html !== html) { el.dataset.html = html; el.innerHTML = html; return true; } return false; }
 
 function budgetLine(a) {
-  const b = a.scope.daily_budget.nanos, pct = b ? Math.min(100, (a.today.nanos / b) * 100) : 0;
-  return `<div class="row between"><span>Today <b>${esc(fmtUSD(a.today))}</b></span><span class="muted">${b ? "of " + esc(fmtUSD(a.scope.daily_budget)) + " daily" : "no daily cap"}</span></div>
+  // A limit is null for no limit; 0 is a real limit of zero.
+  const d = a.scope.daily_budget, b = d ? d.nanos : null;
+  const pct = b === null ? 0 : b === 0 ? 100 : Math.min(100, (a.today.nanos / b) * 100);
+  return `<div class="row between"><span>Today <b>${esc(fmtUSD(a.today))}</b></span><span class="muted">${d ? "of " + esc(fmtUSD(d)) + " daily" : "no daily cap"}</span></div>
     <div class="meter"><i class="${pct > 80 ? "hot" : ""}" style="width:${pct}%"></i></div>`;
 }
 
@@ -346,9 +348,9 @@ function balanceText(a) {
 
 function drawAgentDetail(a) {
   const sc = a.scope, k = a.spend_7d, peak = Math.max(...a.hourly);
-  const limit = (u, word) => (u.nanos ? `${esc(fmtUSD(u))} ${word}` : "");
+  const limit = (u, word) => (u ? `${esc(fmtUSD(u))} ${word}` : "");
   const limits = [limit(sc.daily_budget, "per day"), limit(sc.task_budget, "per task"), limit(sc.velocity_per_minute, "per minute"),
-    sc.approval_threshold.nanos ? "approval above " + esc(fmtUSD(sc.approval_threshold)) : ""].filter(Boolean).join(" · ") || "no spending limits";
+    sc.approval_threshold ? "approval above " + esc(fmtUSD(sc.approval_threshold)) : ""].filter(Boolean).join(" · ") || "no spending limits";
   // Actions sit next to what they act on: Kill beside the agent's name, Edit
   // beside what it is allowed to do (the one place limits are changed).
   const html = `
@@ -403,7 +405,7 @@ function openModal(html) { $("#sheet").innerHTML = html; $("#modal").classList.r
 function closeModal() { $("#modal").classList.add("hide"); }
 $("#modal").addEventListener("click", (e) => { if (e.target.id === "modal") closeModal(); });
 const lines = (v) => v.split(/[\n,]/).map((s) => s.trim()).filter(Boolean);
-const usdField = (u) => (u.nanos ? trimUSD(u.usd) : "");
+const usdField = (u) => (u ? trimUSD(u.usd) : ""); // null: no limit (empty field); 0 stays 0
 
 function editAgent(id) {
   const a = overview.agents.find((x) => x.id === id), sc = a.scope;
@@ -518,8 +520,8 @@ function agentLimits(name) {
   const a = overview && overview.agents.find((x) => x.name === name);
   if (!a) return "";
   const run = a.scope.task_budget, day = a.scope.daily_budget;
-  return (run.nanos ? `<span class="tag p">run ≤ ${esc(fmtUSD(run))}</span>` : `<span class="tag warn" title="Set a per-task budget on the agent to cap each run">no per-run cap</span>`)
-    + (day.nanos ? `<span class="tag p">day ≤ ${esc(fmtUSD(day))}</span>` : "");
+  return (run ? `<span class="tag p">run ≤ ${esc(fmtUSD(run))}</span>` : `<span class="tag warn" title="Set a per-task budget on the agent to cap each run">no per-run cap</span>`)
+    + (day ? `<span class="tag p">day ≤ ${esc(fmtUSD(day))}</span>` : "");
 }
 
 $("#new-tmpl").addEventListener("click", () => editTemplate({ id: "", name: "", description: "", system_prompt: "", default_topic: "",

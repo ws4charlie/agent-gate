@@ -182,7 +182,7 @@ func newPayEnvWith(t *testing.T, deposit money.Nanos, signer func(pe *payEnv) wa
 		}
 	})
 	// The agent behind the test key may pay the one payee, up to $0.30 a day.
-	pe.setScope(func(sc *policy.Scope) { sc.Payees = []string{payTo.Hex()}; sc.DailyBudget = usd * 3 / 10 })
+	pe.setScope(func(sc *policy.Scope) { sc.Payees = []string{payTo.Hex()}; sc.DailyBudget = policy.Limit(usd * 3 / 10) })
 	return pe
 }
 
@@ -659,7 +659,7 @@ func TestPayeeOutsideScopeNeverSigns(t *testing.T) {
 	p := newPayEnv(t)
 	p.setScope(func(s *policy.Scope) {
 		s.Payees = []string{"0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"}
-		s.DailyBudget = usd
+		s.DailyBudget = policy.Limit(usd)
 	})
 	before := p.head()
 	code, m, rid := p.pay("echo", "scope-1")
@@ -714,7 +714,7 @@ func TestPaymentApprovalFlow(t *testing.T) {
 	p := newPayEnv(t)
 	p.setScope(func(s *policy.Scope) {
 		s.Payees = []string{p.payTo.Hex()}
-		s.ApprovalThreshold = 5_000_000 // $0.005: the $0.01 echo needs a human
+		s.ApprovalThreshold = policy.Limit(5_000_000) // $0.005: the $0.01 echo needs a human
 	})
 	code, m, rid := p.pay("echo", "appr-1")
 	if code != 202 || m["status"] != "approval_required" || m["approval_id"] == "" {
@@ -761,7 +761,10 @@ func TestPaymentApprovalFlow(t *testing.T) {
 
 func TestPaymentApprovalDenyReleasesHold(t *testing.T) {
 	p := newPayEnv(t)
-	p.setScope(func(s *policy.Scope) { s.Payees = []string{p.payTo.Hex()}; s.ApprovalThreshold = 5_000_000 })
+	p.setScope(func(s *policy.Scope) {
+		s.Payees = []string{p.payTo.Hex()}
+		s.ApprovalThreshold = policy.Limit(5_000_000)
+	})
 	_, m, _ := p.pay("echo", "appr-2")
 	id := m["approval_id"].(string)
 	if _, err := p.srv.Approvals.Deny(context.Background(), id, "bob"); err != nil {

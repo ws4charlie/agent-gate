@@ -14,6 +14,7 @@ import (
 	cedar "github.com/cedar-policy/cedar-go"
 	"github.com/cedar-policy/cedar-go/types"
 
+	"github.com/ws4charlie/agent-gate/internal/money"
 	"github.com/ws4charlie/agent-gate/internal/policy"
 )
 
@@ -28,9 +29,11 @@ const VerdictError = "error"
 // earliest one here is the one Go would have reported.
 var order = []string{
 	policy.RuleKilled, policy.RuleRevoked, policy.RuleInvalid,
-	policy.RuleScopeModel, policy.RuleScopeTool, policy.RuleScopePayee,
+	policy.RuleScopeModel, policy.RuleScopeTool, policy.RuleScopePayee, policy.RuleAssetNotAllowed,
 	policy.RuleRegistryUnapproved,
-	policy.RuleBudgetDaily, policy.RuleBudgetTask, policy.RuleVelocity,
+	policy.RuleMaxPerPayment, policy.RuleVelocity,
+	policy.RuleBudgetTask, policy.RuleBudgetDaily, policy.RuleBudgetMonthly,
+	policy.RuleAccountDaily, policy.RuleAccountMonthly,
 	policy.RuleApprovalThreshold,
 }
 
@@ -119,21 +122,37 @@ func actionFor(k policy.Kind) string {
 
 func long(n int64) types.Long { return types.Long(n) }
 
+// limits sets one attribute per limit that is set; an unset limit (no limit)
+// stays absent.
+func limits(m cedar.RecordMap, l map[string]*money.Nanos) {
+	for k, v := range l {
+		if v != nil {
+			m[cedar.String(k)] = long(int64(*v))
+		}
+	}
+}
+
 // Decide evaluates one request and maps the Cedar result back to the Go
 // engine's vocabulary. Any Cedar failure, or a panic, comes back as err.
 //
 // Request and snapshot are translated like this: the agent is the principal
-// with its status and limits as attributes (0 = no limit); the kind is the
-// action; the model or tool is the resource; amounts and spend go in the
-// context. Two things are computed in Go and handed over as facts:
+// with its status and limits as attributes; its account is an Account entity
+// (principal.account) with the account's limits. A limit that is not set (no
+// limit) is an absent attribute, so the policies test it with `has`; a set
+// limit, 0 included, is enforced. The kind is the action; the model or tool is
+// the resource; amounts and spend go in the context. Some things are computed
+// in Go and handed over as facts:
 //
-//   - model_in_scope, tool_in_scope, payee_in_scope: wildcard allowlists
-//     ("claude-*") are not set membership, so policy.MatchAny answers them.
+//   - model_in_scope, tool_in_scope, payee_in_scope and the account_* forms:
+//     wildcard allowlists ("claude-*") are not set membership, so
+//     policy.MatchAny and policy.AccountAllows answer them.
+//   - asset_in_scope, account_asset_in_scope: policy.AssetAllowed (an empty
+//     list allows any asset; a payment without an on-chain asset is not judged).
 //   - registry_on, registry_approved: the AI Registry lookup is done by the
 //     caller (Snapshot.Registry); Cedar only reads the result.
-//   - daily_total, task_total, velocity_total: spent + amount, summed with
-//     the same int64 arithmetic as policy.Evaluate. Cedar arithmetic fails on
-//     overflow, and a failing policy would be skipped silently.
+//   - the *_total values: spent + amount, summed with the same int64
+//     arithmetic as policy.Evaluate. Cedar arithmetic fails on overflow, and
+//     a failing policy would be skipped silently.
 func (e *Engine) Decide(r policy.Request, s policy.Snapshot) (verdict, rule string, err error) {
 	defer func() {
 		if p := recover(); p != nil {
@@ -144,17 +163,22 @@ func (e *Engine) Decide(r policy.Request, s policy.Snapshot) (verdict, rule stri
 		return "", "", fmt.Errorf("cedar: snapshot belongs to another agent")
 	}
 	principal := cedar.NewEntityUID("Agent", cedar.String(r.AgentID))
-	sc := s.Scope
-	entities := cedar.EntityMap{principal: {
-		UID: principal,
-		Attributes: cedar.NewRecord(cedar.RecordMap{
-			"status":              cedar.String(s.Status),
-			"daily_budget":        long(int64(sc.DailyBudget)),
-			"task_budget":         long(int64(sc.TaskBudget)),
-			"velocity_per_minute": long(int64(sc.VelocityPerMinute)),
-			"approval_threshold":  long(int64(sc.ApprovalThreshold)),
-		}),
-	}}
+	account := cedar.NewEntityUID("Account", cedar.String(r.AgentID))
+	sc, ac := s.Scope, s.Account
+	agentAttrs := cedar.RecordMap{"status": cedar.String(s.Status), "account": account}
+	limits(agentAttrs, map[string]*money.Nanos{
+		"daily_budget": sc.DailyBudget, "monthly_budget": sc.MonthlyBudget, "task_budget": sc.TaskBudget,
+		"velocity_per_minute": sc.VelocityPerMinute, "approval_threshold": sc.ApprovalThreshold, "max_per_payment": sc.MaxPerPayment,
+	})
+	acctAttrs := cedar.RecordMap{}
+	limits(acctAttrs, map[string]*money.Nanos{
+		"daily_budget": ac.DailyBudget, "monthly_budget": ac.MonthlyBudget, "task_budget": ac.TaskBudget,
+		"velocity_per_minute": ac.VelocityPerMinute, "approval_threshold": ac.ApprovalThreshold, "max_per_payment": ac.MaxPerPayment,
+	})
+	entities := cedar.EntityMap{
+		principal: {UID: principal, Attributes: cedar.NewRecord(agentAttrs)},
+		account:   {UID: account, Attributes: cedar.NewRecord(acctAttrs)},
+	}
 	resType, resID := cedar.EntityType("Tool"), r.Tool
 	if r.Kind == policy.KindModel {
 		resType, resID = "Model", r.Model
@@ -167,15 +191,23 @@ func (e *Engine) Decide(r policy.Request, s policy.Snapshot) (verdict, rule stri
 		Action:    cedar.NewEntityUID("Action", cedar.String(actionFor(r.Kind))),
 		Resource:  cedar.NewEntityUID(resType, cedar.String(resID)),
 		Context: cedar.NewRecord(cedar.RecordMap{
-			"amount":         long(amt),
-			"daily_total":    long(int64(s.DailySpent) + amt),
-			"task_total":     long(int64(s.TaskSpent) + amt),
-			"velocity_total": long(int64(s.VelocitySpent) + amt),
-			"approved":       cedar.Boolean(r.Approved),
-			"valid":          cedar.Boolean(valid),
-			"model_in_scope": cedar.Boolean(policy.MatchAny(sc.Models, r.Model, false)),
-			"tool_in_scope":  cedar.Boolean(policy.MatchAny(sc.Tools, r.Tool, false)),
-			"payee_in_scope": cedar.Boolean(policy.MatchAny(sc.Payees, r.Payee, true)),
+			"amount":                 long(amt),
+			"daily_total":            long(int64(s.DailySpent) + amt),
+			"monthly_total":          long(int64(s.MonthlySpent) + amt),
+			"task_total":             long(int64(s.TaskSpent) + amt),
+			"velocity_total":         long(int64(s.VelocitySpent) + amt),
+			"account_daily_total":    long(int64(s.AccountDailySpent) + amt),
+			"account_monthly_total":  long(int64(s.AccountMonthlySpent) + amt),
+			"approved":               cedar.Boolean(r.Approved),
+			"valid":                  cedar.Boolean(valid),
+			"model_in_scope":         cedar.Boolean(policy.MatchAny(sc.Models, r.Model, false)),
+			"tool_in_scope":          cedar.Boolean(policy.MatchAny(sc.Tools, r.Tool, false)),
+			"payee_in_scope":         cedar.Boolean(policy.MatchAny(sc.Payees, r.Payee, true)),
+			"asset_in_scope":         cedar.Boolean(policy.AssetAllowed(sc.Assets, r.Asset)),
+			"account_model_in_scope": cedar.Boolean(policy.AccountAllows(ac.Models, r.Model, false)),
+			"account_tool_in_scope":  cedar.Boolean(policy.AccountAllows(ac.Tools, r.Tool, false)),
+			"account_payee_in_scope": cedar.Boolean(policy.AccountAllows(ac.Payees, r.Payee, true)),
+			"account_asset_in_scope": cedar.Boolean(policy.AssetAllowed(ac.Assets, r.Asset)),
 			// The registry state of the model or tool, looked up by the caller.
 			"registry_on":       cedar.Boolean(s.Registry.On),
 			"registry_approved": cedar.Boolean(s.Registry.Passes()),

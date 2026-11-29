@@ -131,6 +131,8 @@ func (s *Server) endpoints() []endpoint {
 		write(http.MethodPost, "/console/v1/agents/{id}/resume", s.handleResume),
 		write(http.MethodPatch, "/console/v1/agents/{id}", s.handleRename),
 		write(http.MethodPut, "/console/v1/policies/agents/{id}", s.handleSetAgentPolicy),
+		get("/console/v1/policies/accounts/{id}", s.handleAccountPolicy),
+		write(http.MethodPut, "/console/v1/policies/accounts/{id}", s.handleSetAccountPolicy),
 	}
 }
 

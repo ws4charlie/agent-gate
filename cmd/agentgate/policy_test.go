@@ -12,6 +12,7 @@ import (
 	"github.com/ws4charlie/agent-gate/internal/approval"
 	"github.com/ws4charlie/agent-gate/internal/db/dbtest"
 	"github.com/ws4charlie/agent-gate/internal/ledger"
+	"github.com/ws4charlie/agent-gate/internal/money"
 	"github.com/ws4charlie/agent-gate/internal/policy"
 )
 
@@ -67,7 +68,8 @@ func TestAgentCreateListRevoke(t *testing.T) {
 	}
 	sc := a.Scope
 	if len(sc.Models) != 2 || sc.Models[0] != "claude-*" || sc.Tools[0] != "echo" || len(sc.Payees) != 1 ||
-		sc.DailyBudget != 5_000_000_000 || sc.TaskBudget != 1_000_000_000 || sc.VelocityPerMinute != 500_000_000 || sc.ApprovalThreshold != 250_000_000 {
+		!isLimit(sc.DailyBudget, 5_000_000_000) || !isLimit(sc.TaskBudget, 1_000_000_000) || !isLimit(sc.VelocityPerMinute, 500_000_000) ||
+		!isLimit(sc.ApprovalThreshold, 250_000_000) || sc.MonthlyBudget != nil || sc.MaxPerPayment != nil {
 		t.Fatalf("scope %+v", sc)
 	}
 	list, err := c.run("agent", "list")
@@ -310,5 +312,36 @@ func TestAgentKeyExpiryAndRotateCLI(t *testing.T) {
 	time.Sleep(5 * time.Millisecond)
 	if out, _ := c.run("agent", "list"); !strings.Contains(out, "expired") {
 		t.Fatalf("list lacks expired: %s", out)
+	}
+}
+
+// isLimit reports whether l is set to n.
+func isLimit(l *money.Nanos, n money.Nanos) bool { return l != nil && *l == n }
+
+// P5 and P5-fix1: the CLI writes scopes in the current format, so a 0 it
+// writes is a real zero, and none (or a flag left out) is no limit.
+func TestAgentCreateRealZeroAndMarker(t *testing.T) {
+	c := newCLI(t)
+	ctx := context.Background()
+	out, err := c.run("agent", "create", "--account", c.acct, "--name", "zero", "--models", "*", "--daily", "0", "--monthly", "none",
+		"--max-per-payment", "0.5", "--assets", "eip155:31337:0x5FbDB2315678afecb367f032d93F642f64180aa3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := c.st.Authenticate(ctx, strings.TrimSpace(out))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := a.Scope
+	if !isLimit(sc.DailyBudget, 0) || sc.MonthlyBudget != nil || sc.TaskBudget != nil || !isLimit(sc.MaxPerPayment, 500_000_000) ||
+		len(sc.Assets) != 1 || sc.Assets[0] != "eip155:31337/erc20:0x5fbdb2315678afecb367f032d93f642f64180aa3" || sc.Schema != policy.ScopeSchema {
+		t.Fatalf("scope %+v", sc)
+	}
+	snap, _ := c.st.Snapshot(ctx, a.ID, "")
+	if d := policy.Evaluate(policy.Request{AgentID: a.ID, Kind: policy.KindModel, Model: "x", Amount: 1}, snap); d.Rule != policy.RuleBudgetDaily {
+		t.Fatalf("--daily 0 did not stop spend: %s", d.Rule)
+	}
+	if _, err := c.run("agent", "create", "--account", c.acct, "--name", "bad-asset", "--assets", "usdc"); err == nil {
+		t.Fatal("a bad asset was accepted")
 	}
 }

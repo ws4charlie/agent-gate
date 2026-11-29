@@ -265,7 +265,10 @@ func TestGenAIPaymentSpans(t *testing.T) {
 	noContent(t, p.env, p.payTo.Hex(), "paid answer")
 
 	q := newPayMCPEnv(t)
-	q.setScope(func(sc *policy.Scope) { sc.Payees = []string{q.payTo.Hex()}; sc.ApprovalThreshold = 5_000_000 })
+	q.setScope(func(sc *policy.Scope) {
+		sc.Payees = []string{q.payTo.Hex()}
+		sc.ApprovalThreshold = policy.Limit(5_000_000)
+	})
 	resp, _ = q.call("sp-2")
 	q.auditRow(resp)
 	wantAttrs(t, attrs(rootSpan(t, q.env, "execute_tool lookup")), map[string]any{

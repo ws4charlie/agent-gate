@@ -239,12 +239,14 @@ func (c *call) evaluate(req policy.Request, approvalID string) (policy.Decision,
 	return x.d, true
 }
 
-// denyResponse refuses the request with the rule id. Budget and velocity are
-// "not now" (429); everything else is "no" (403).
+// denyResponse refuses the request with the rule id. Budgets (the agent's and
+// the account's) and velocity are "not now" (429); everything else, the
+// per-payment maximum and the asset allowlist included, is "no" (403).
 func (c *call) denyResponse(d policy.Decision) {
 	status := http.StatusForbidden
 	switch d.Rule {
-	case policy.RuleBudgetDaily, policy.RuleBudgetTask, policy.RuleVelocity:
+	case policy.RuleBudgetDaily, policy.RuleBudgetTask, policy.RuleBudgetMonthly, policy.RuleVelocity,
+		policy.RuleAccountDaily, policy.RuleAccountMonthly:
 		status = http.StatusTooManyRequests
 	case policy.RuleInvalid:
 		status = http.StatusBadRequest
@@ -260,8 +262,8 @@ func (c *call) denyResponse(d policy.Decision) {
 // race; the hold is released and the request is refused with the rule that
 // ran out.
 func (c *call) charge(h ledger.Hold, req policy.Request) bool {
-	rule, err := c.s.Agents.Charge(c.ctx, agents.ChargeReq{HoldID: h.ID, AgentID: c.agent.ID, TaskID: req.TaskID,
-		Amount: req.Amount, Scope: c.snap.Scope})
+	rule, err := c.s.Agents.Charge(c.ctx, agents.ChargeReq{HoldID: h.ID, AgentID: c.agent.ID,
+		TaskID: req.TaskID, Amount: req.Amount, Scope: c.snap.Scope, Account: c.snap.Account})
 	switch {
 	case err != nil:
 		c.s.Log.Error("charge", "request_id", c.ev.RequestID, "err", err)

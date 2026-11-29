@@ -22,6 +22,7 @@ const (
 	maxModels     = 64
 	maxTools      = 128
 	maxPayees     = 256
+	maxAssets     = 64
 	maxEntryLen   = 128
 	maxAmountUSD  = 1_000_000
 	amountPattern = `^(0|[1-9][0-9]{0,6})(\.[0-9]{1,9})?$`
@@ -73,38 +74,31 @@ func decodeBody(r *http.Request, dst any) error {
 	return nil
 }
 
-// errZeroLimit: in Gate's policy engine 0 means "no limit", so a console
-// write may not send 0 and silently get an unlimited budget. "No limit" is null.
-var errZeroLimit = errors.New("0 is not accepted: Gate cannot yet enforce a zero limit (0 would mean no limit). Send null for no limit, or kill the agent to stop all spend")
-
-// limit reads an amount field: null is no limit (0 in the engine); a decimal
-// USD string above 0 is the limit. A missing field is an error (PUT replaces
-// the whole policy).
-func limit(name string, raw json.RawMessage) (money.Nanos, error) {
+// limit reads an amount field: null is no limit (nil); a decimal USD string
+// is the limit, and "0" is a real limit of zero (nothing may be spent). A
+// missing field is an error (PUT replaces the whole policy).
+func limit(name string, raw json.RawMessage) (*money.Nanos, error) {
 	if raw == nil {
-		return 0, bad("%s is required (null for no limit)", name)
+		return nil, bad("%s is required (null for no limit, \"0\" for none at all)", name)
 	}
 	if string(raw) == "null" {
-		return 0, nil
+		return nil, nil
 	}
 	var s string
 	if err := json.Unmarshal(raw, &s); err != nil {
-		return 0, bad("%s must be a decimal string in USD, e.g. \"12.50\", or null", name)
+		return nil, bad("%s must be a decimal string in USD, e.g. \"12.50\", or null", name)
 	}
 	if !amountRE.MatchString(s) {
-		return 0, bad("%s %q is not a non-negative decimal amount in USD with at most 9 decimals", name, s)
+		return nil, bad("%s %q is not a non-negative decimal amount in USD with at most 9 decimals", name, s)
 	}
 	n, err := money.FromUSD(s)
 	if err != nil {
-		return 0, bad("%s: %v", name, err)
-	}
-	if n == 0 {
-		return 0, bad("%s: %v", name, errZeroLimit)
+		return nil, bad("%s: %v", name, err)
 	}
 	if n > money.Nanos(maxAmountUSD)*1_000_000_000 {
-		return 0, bad("%s is over $%d", name, maxAmountUSD)
+		return nil, bad("%s is over $%d", name, maxAmountUSD)
 	}
-	return n, nil
+	return policy.Limit(n), nil
 }
 
 // list reads an allowlist: an array (maybe empty) of entries that each pass ok.
@@ -171,32 +165,98 @@ func validPayee(s string) error {
 	return errors.New("not an EVM address or a bank recipient id")
 }
 
-// policyEdit is the body of PUT /console/v1/policies/agents/{id}: the whole
-// policy, every field present. Amounts are USD decimal strings or null.
-type policyEdit struct {
+// validAsset: a CAIP-19 id (eip155:<chain id>/erc20:<0x contract>) or the
+// pair eip155:<chain id>:<0x contract>. It is stored in its canonical form.
+func validAsset(s string) error {
+	if _, err := policy.CanonicalAsset(s); err != nil {
+		return errors.New("not an asset: want eip155:<chain id>/erc20:<0x contract> or eip155:<chain id>:<0x contract>")
+	}
+	return nil
+}
+
+// assets reads an asset allowlist and returns it in canonical form.
+func assets(raw json.RawMessage) ([]string, error) {
+	in, err := list("assets", raw, maxAssets, validAsset)
+	if err != nil {
+		return nil, err
+	}
+	out := []string{}
+	seen := map[string]bool{}
+	for _, a := range in {
+		c, _ := policy.CanonicalAsset(a)
+		if !seen[c] {
+			seen[c] = true
+			out = append(out, c)
+		}
+	}
+	return out, nil
+}
+
+// limitFields is the limit part of a policy body, shared by agents and
+// accounts. Every field is required; null is no limit.
+type limitFields struct {
 	DailyBudget       json.RawMessage `json:"daily_budget"`
+	MonthlyBudget     json.RawMessage `json:"monthly_budget"`
 	TaskBudget        json.RawMessage `json:"task_budget"`
 	VelocityPerMinute json.RawMessage `json:"velocity_per_minute"`
 	ApprovalThreshold json.RawMessage `json:"approval_threshold"`
-	Models            json.RawMessage `json:"models"`
-	Tools             json.RawMessage `json:"tools"`
-	Payees            json.RawMessage `json:"payees"`
-	Secrets           json.RawMessage `json:"secrets"`
+	MaxPerPayment     json.RawMessage `json:"max_per_payment"`
 }
 
-func (e policyEdit) scope() (policy.Scope, error) {
-	var sc policy.Scope
+type limitSet struct{ daily, monthly, task, velocity, approval, maxPay *money.Nanos }
+
+func (l limitFields) read() (limitSet, error) {
+	var out limitSet
 	var err error
 	for _, f := range []struct {
 		name string
 		raw  json.RawMessage
-		dst  *money.Nanos
-	}{{"daily_budget", e.DailyBudget, &sc.DailyBudget}, {"task_budget", e.TaskBudget, &sc.TaskBudget},
-		{"velocity_per_minute", e.VelocityPerMinute, &sc.VelocityPerMinute}, {"approval_threshold", e.ApprovalThreshold, &sc.ApprovalThreshold}} {
+		dst  **money.Nanos
+	}{{"daily_budget", l.DailyBudget, &out.daily}, {"monthly_budget", l.MonthlyBudget, &out.monthly},
+		{"task_budget", l.TaskBudget, &out.task}, {"velocity_per_minute", l.VelocityPerMinute, &out.velocity},
+		{"approval_threshold", l.ApprovalThreshold, &out.approval}, {"max_per_payment", l.MaxPerPayment, &out.maxPay}} {
 		if *f.dst, err = limit(f.name, f.raw); err != nil {
-			return sc, err
+			return out, err
 		}
 	}
+	return out, nil
+}
+
+// policyEdit is the body of PUT /console/v1/policies/agents/{id}: the whole
+// policy, every field present. Amounts are USD decimal strings or null.
+type policyEdit struct {
+	limitFields
+	Models  json.RawMessage `json:"models"`
+	Tools   json.RawMessage `json:"tools"`
+	Payees  json.RawMessage `json:"payees"`
+	Assets  json.RawMessage `json:"assets"`
+	Secrets json.RawMessage `json:"secrets"`
+}
+
+// apply writes the fields this body carries onto the stored scope, after
+// every one of them is valid; a field of policy.Scope that the body does not
+// carry stays as stored (TestPolicyEditCoversTheScope keeps that list empty
+// today). Nothing is changed when a field is invalid.
+func (e policyEdit) apply(cur *policy.Scope) error {
+	sc, err := e.read()
+	if err != nil {
+		return err
+	}
+	cur.DailyBudget, cur.MonthlyBudget, cur.TaskBudget = sc.DailyBudget, sc.MonthlyBudget, sc.TaskBudget
+	cur.VelocityPerMinute, cur.ApprovalThreshold, cur.MaxPerPayment = sc.VelocityPerMinute, sc.ApprovalThreshold, sc.MaxPerPayment
+	cur.Models, cur.Tools, cur.Payees, cur.Assets, cur.Secrets = sc.Models, sc.Tools, sc.Payees, sc.Assets, sc.Secrets
+	return nil
+}
+
+// read validates the body into the fields it carries.
+func (e policyEdit) read() (policy.Scope, error) {
+	var sc policy.Scope
+	l, err := e.limitFields.read()
+	if err != nil {
+		return sc, err
+	}
+	sc.DailyBudget, sc.MonthlyBudget, sc.TaskBudget = l.daily, l.monthly, l.task
+	sc.VelocityPerMinute, sc.ApprovalThreshold, sc.MaxPerPayment = l.velocity, l.approval, l.maxPay
 	if sc.Models, err = list("models", e.Models, maxModels, validModel); err != nil {
 		return sc, err
 	}
@@ -205,6 +265,12 @@ func (e policyEdit) scope() (policy.Scope, error) {
 	}
 	if sc.Payees, err = list("payees", e.Payees, maxPayees, validPayee); err != nil {
 		return sc, err
+	}
+	if sc.Assets, err = assets(e.Assets); err != nil {
+		return sc, err
+	}
+	if len(sc.Assets) == 0 {
+		sc.Assets = nil // stored absent: any asset
 	}
 	var secrets string
 	if e.Secrets == nil || json.Unmarshal(e.Secrets, &secrets) != nil {
@@ -218,4 +284,44 @@ func (e policyEdit) scope() (policy.Scope, error) {
 		return sc, bad("secrets must be confirm or block")
 	}
 	return sc, nil
+}
+
+// accountPolicyEdit is the body of PUT /console/v1/policies/accounts/{id}:
+// the whole account policy, every field present. Lists may be empty, which
+// adds no restriction over the agents' own.
+type accountPolicyEdit struct {
+	limitFields
+	Models json.RawMessage `json:"models"`
+	Tools  json.RawMessage `json:"tools"`
+	Payees json.RawMessage `json:"payees"`
+	Assets json.RawMessage `json:"assets"`
+}
+
+func (e accountPolicyEdit) policy() (policy.AccountPolicy, error) {
+	var ap policy.AccountPolicy
+	l, err := e.limitFields.read()
+	if err != nil {
+		return ap, err
+	}
+	ap.DailyBudget, ap.MonthlyBudget, ap.TaskBudget = l.daily, l.monthly, l.task
+	ap.VelocityPerMinute, ap.ApprovalThreshold, ap.MaxPerPayment = l.velocity, l.approval, l.maxPay
+	if ap.Models, err = list("models", e.Models, maxModels, validModel); err != nil {
+		return ap, err
+	}
+	if ap.Tools, err = list("tools", e.Tools, maxTools, validTool); err != nil {
+		return ap, err
+	}
+	if ap.Payees, err = list("payees", e.Payees, maxPayees, validPayee); err != nil {
+		return ap, err
+	}
+	if ap.Assets, err = assets(e.Assets); err != nil {
+		return ap, err
+	}
+	// Empty lists are stored absent: the same policy has one form, so one version.
+	for _, l := range []*[]string{&ap.Models, &ap.Tools, &ap.Payees, &ap.Assets} {
+		if len(*l) == 0 {
+			*l = nil
+		}
+	}
+	return ap, nil
 }

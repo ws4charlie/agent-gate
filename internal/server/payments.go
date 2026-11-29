@@ -212,6 +212,15 @@ func (c *call) payChallenge(t payTarget) {
 	req, amount, ch, input := t.Req, t.Amount, t.Ch, t.Input
 	c.ev.Cost = 0
 
+	// The asset the tool asks to be paid in, named so the asset allowlist can
+	// judge it. Requirements whose asset cannot be named are refused here,
+	// before any ledger row, policy decision or signature.
+	asset, aok := policy.AssetID(req.Network, req.Asset)
+	if !aok {
+		c.fail(http.StatusBadGateway, StatusPaymentFailed, "bad_payment_requirements", "paid tool named no usable asset (want an eip155 network and a token contract)", nil)
+		return
+	}
+
 	// 2. Idempotency key, task, and any approval already queued for this request.
 	task, ok := c.taskID()
 	if !ok {
@@ -223,6 +232,8 @@ func (c *call) payChallenge(t payTarget) {
 	}
 	// The fingerprint pins what a human approves: the tool, the payee, the
 	// amount and network the tool asked for, the task and the tool input.
+	// The asset is not in it on purpose: an approval lifts only the threshold,
+	// so the asset allowlist is still checked on the approved replay.
 	fp := approval.Fingerprint("payment", in.Tool, strings.ToLower(req.PayTo), itoa(int64(amount)), req.Network, task, bodyHash(input))
 	approved, approvalID, stop := c.checkApproval(idem, fp)
 	if stop {
@@ -271,7 +282,7 @@ func (c *call) payChallenge(t payTarget) {
 
 	// 4. Screen before sign (I10). A refusal never reaches the wallet.
 	preq := policy.Request{AgentID: agent.ID, Kind: policy.KindPayment, Tool: t.PolicyTool, Payee: req.PayTo, Network: req.Network,
-		Amount: amount, TaskID: task, HoldID: hold.ID, Approved: approved}
+		Asset: asset, Amount: amount, TaskID: task, HoldID: hold.ID, Approved: approved}
 	d, ok := c.evaluate(preq, approvalID)
 	c.notePayment(req.Network, int64(amount))
 	if ok {

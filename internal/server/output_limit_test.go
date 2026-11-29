@@ -43,7 +43,7 @@ func TestEstimateUsesTheLargerOutputLimit(t *testing.T) {
 	small := `{"model":"oa/m","max_tokens":1,"max_completion_tokens":1,"messages":[{"role":"user","content":"hi"}]}`
 	both := `{"model":"oa/m","max_tokens":90000,"max_completion_tokens":1,"messages":[{"role":"user","content":"hi"}]}`
 	e := newEnv(t, 100*usd, nil)
-	e.setScope(func(s *policy.Scope) { s.DailyBudget = estimate(small) * 2 })
+	e.setScope(func(s *policy.Scope) { s.DailyBudget = policy.Limit(estimate(small) * 2) })
 	e.fake.SetDefault(fakeupstream.Script{InputTokens: 1, OutputTokens: 1, CostUSD: "0.000001"})
 	resp, b := e.do("/v1/chat/completions", both, nil)
 	if resp.StatusCode != 429 || errCode(jsonBody(t, b)) != policy.RuleBudgetDaily {

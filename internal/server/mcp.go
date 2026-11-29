@@ -264,11 +264,14 @@ func finalMessage(resp *http.Response, id json.RawMessage) ([]byte, error) {
 
 // ---- tools/list ----
 
-// scopeOnly is a snapshot with every limit removed, so that Evaluate can only
-// answer from the allowlist. It lets the gateway ask "is this tool in scope?"
-// with the one engine instead of a second matcher (no second gate).
+// scopeOnly is a snapshot with every limit removed, the agent's and the
+// account's, so that Evaluate can only answer from the allowlists. It lets the
+// gateway ask "is this tool in scope?" with the one engine instead of a second
+// matcher (no second gate).
 func scopeOnly(s policy.Snapshot) policy.Snapshot {
-	s.Scope.DailyBudget, s.Scope.TaskBudget, s.Scope.VelocityPerMinute, s.Scope.ApprovalThreshold = 0, 0, 0, 0
+	sc, a := &s.Scope, &s.Account
+	sc.DailyBudget, sc.MonthlyBudget, sc.TaskBudget, sc.VelocityPerMinute, sc.ApprovalThreshold, sc.MaxPerPayment = nil, nil, nil, nil, nil, nil
+	a.DailyBudget, a.MonthlyBudget, a.TaskBudget, a.VelocityPerMinute, a.ApprovalThreshold, a.MaxPerPayment = nil, nil, nil, nil, nil, nil
 	return s
 }
 

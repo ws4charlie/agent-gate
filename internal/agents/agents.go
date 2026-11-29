@@ -14,8 +14,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -69,6 +71,10 @@ type Agent struct {
 type Store struct {
 	pool *pgxpool.Pool
 	now  func() time.Time
+	// Log gets the warning for a scope from a writer older than migration
+	// 0017 (nil: slog.Default()), once per agent per process.
+	Log    *slog.Logger
+	warned sync.Map // agent id -> true
 }
 
 func NewStore(pool *pgxpool.Pool) *Store { return &Store{pool: pool, now: time.Now} }
@@ -96,6 +102,7 @@ func (s *Store) CreateWithTTL(ctx context.Context, accountID, name string, scope
 	}
 	secret = keyPrefix + base64.RawURLEncoding.EncodeToString(raw[:])
 	h := sha256.Sum256([]byte(secret))
+	scope.Stamp()
 	sj, err := json.Marshal(scope)
 	if err != nil {
 		return "", Agent{}, err
@@ -133,9 +140,11 @@ func scanMore(row pgx.Row, extra ...any) (Agent, error) {
 		return Agent{}, err
 	}
 	a.Status = policy.Status(st)
-	if err := json.Unmarshal(sj, &a.Scope); err != nil {
+	sc, _, err := policy.DecodeScope(sj) // the warning is logged where the scope is enforced (Snapshot)
+	if err != nil {
 		return Agent{}, fmt.Errorf("agent %s: bad scope: %w", a.ID, err)
 	}
+	a.Scope = sc
 	return a, nil
 }
 
@@ -332,25 +341,72 @@ func (s *Store) Resume(ctx context.Context, ref string) (Agent, error) {
 	return s.setStatus(ctx, ref, policy.StatusActive, "status = 'killed'")
 }
 
-// SetScope replaces an agent's scope. The next request is judged by the new
-// one: the policy snapshot reads the scope on every request. Spend already
-// counted in the budget windows stays, so lowering a budget below today's
-// spend refuses the next request. A revoked agent cannot be changed.
-func (s *Store) SetScope(ctx context.Context, ref string, scope policy.Scope) (Agent, error) {
-	sj, err := json.Marshal(scope)
+// EditScope changes an agent's scope: edit gets the stored scope and changes
+// what it means to change; everything else stays. Read, edit and write run in
+// one transaction with the row locked, so two edits cannot lose each other's
+// changes and no caller can drop a field it did not mention (there is no
+// whole-scope replace). The next request is judged by the new scope: the
+// policy snapshot reads it on every request. Spend already counted in the
+// budget windows stays, so lowering a budget below today's spend refuses the
+// next request. A revoked agent cannot be changed. An error from edit aborts
+// the change and is returned as it is.
+func (s *Store) EditScope(ctx context.Context, ref string, edit func(*policy.Scope) error) (Agent, error) {
+	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return Agent{}, err
 	}
-	a, err := scan(s.pool.QueryRow(ctx, `UPDATE agents SET scope=$2
-		WHERE (id=$1 OR name=$1) AND status <> 'revoked' RETURNING `+agentCols, ref, sj))
+	defer tx.Rollback(ctx)
+	var id string
+	var sj []byte
+	err = tx.QueryRow(ctx, `SELECT id, scope FROM agents WHERE (id=$1 OR name=$1) AND status <> 'revoked' FOR UPDATE`, ref).Scan(&id, &sj)
 	if errors.Is(err, pgx.ErrNoRows) {
-		cur, gerr := s.Get(ctx, ref)
-		if gerr != nil {
-			return Agent{}, gerr
-		}
-		return Agent{}, fmt.Errorf("%w: agent %s is %s", ErrBadState, cur.Name, cur.Status)
+		_ = tx.Rollback(ctx)
+		return Agent{}, s.notChangeable(ctx, ref)
 	}
-	return a, err
+	if err != nil {
+		return Agent{}, err
+	}
+	sc, err := s.decodeScope(id, sj)
+	if err != nil {
+		return Agent{}, err
+	}
+	if err := edit(&sc); err != nil {
+		return Agent{}, err
+	}
+	sc.Stamp()
+	nj, err := json.Marshal(sc)
+	if err != nil {
+		return Agent{}, err
+	}
+	a, err := scan(tx.QueryRow(ctx, `UPDATE agents SET scope=$2 WHERE id=$1 RETURNING `+agentCols, id, nj))
+	if err != nil {
+		return Agent{}, err
+	}
+	return a, tx.Commit(ctx)
+}
+
+// decodeScope reads a stored scope (policy.DecodeScope) and logs one warning
+// when it was written by a writer from before migration 0017.
+func (s *Store) decodeScope(agentID string, b []byte) (policy.Scope, error) {
+	sc, legacy, err := policy.DecodeScope(b)
+	if err != nil {
+		return policy.Scope{}, fmt.Errorf("agent %s: bad scope: %w", agentID, err)
+	}
+	if len(legacy) == 0 {
+		return sc, nil
+	}
+	if _, seen := s.warned.LoadOrStore(agentID, true); !seen {
+		s.log().Warn("agent scope written by a writer from before migration 0017: its 0 limits are read as no limit; save the policy again to fix it",
+			"agent_id", agentID, "limits", strings.Join(legacy, ","))
+	}
+	return sc, nil
+}
+
+func (s *Store) log() *slog.Logger {
+	if s.Log != nil {
+		return s.Log
+	}
+	return slog.Default()
 }
 
 // setStatus moves an agent to `to` when `from` (a SQL condition) holds. If the
@@ -457,6 +513,9 @@ const velocityWindow = time.Minute
 
 func dayKey(t time.Time) string { return "day:" + t.UTC().Format("2006-01-02") }
 
+// monthKey is the UTC calendar month.
+func monthKey(t time.Time) string { return "month:" + t.UTC().Format("2006-01") }
+
 // taskKey: a request without X-AgentGate-Task counts as the task "default", so
 // leaving the header out cannot dodge a task budget.
 func taskKey(id string) string {
@@ -466,18 +525,23 @@ func taskKey(id string) string {
 	return "task:" + id
 }
 
-// Snapshot loads the agent's current status, scope and counters for one task.
-// It is a read: Charge is what enforces.
+// Snapshot loads the agent's current status, scope, account policy and
+// counters for one task. It is a read: Charge is what enforces.
 func (s *Store) Snapshot(ctx context.Context, agentID, taskID string) (policy.Snapshot, error) {
 	now := s.now()
-	var sj []byte
-	var st string
-	var daily, task, vel int64
-	err := s.pool.QueryRow(ctx, `SELECT a.status, a.scope,
+	var sj, pj []byte
+	var st, acct string
+	var daily, month, task, vel, aDaily, aMonth int64
+	err := s.pool.QueryRow(ctx, `SELECT a.status, a.scope, a.account_id,
+		(SELECT policy FROM account_policies WHERE account_id=a.account_id),
 		COALESCE((SELECT spent_nanos FROM budget_windows WHERE agent_id=a.id AND window_key=$2), 0),
 		COALESCE((SELECT spent_nanos FROM budget_windows WHERE agent_id=a.id AND window_key=$3), 0),
-		COALESCE((SELECT sum(amount_nanos) FROM budget_charges WHERE agent_id=a.id AND at > $4), 0)::bigint
-		FROM agents a WHERE a.id=$1`, agentID, dayKey(now), taskKey(taskID), now.Add(-velocityWindow).UTC()).Scan(&st, &sj, &daily, &task, &vel)
+		COALESCE((SELECT spent_nanos FROM budget_windows WHERE agent_id=a.id AND window_key=$4), 0),
+		COALESCE((SELECT sum(amount_nanos) FROM budget_charges WHERE agent_id=a.id AND at > $5), 0)::bigint,
+		COALESCE((SELECT spent_nanos FROM account_budget_windows WHERE account_id=a.account_id AND window_key=$2), 0),
+		COALESCE((SELECT spent_nanos FROM account_budget_windows WHERE account_id=a.account_id AND window_key=$3), 0)
+		FROM agents a WHERE a.id=$1`, agentID, dayKey(now), monthKey(now), taskKey(taskID), now.Add(-velocityWindow).UTC()).
+		Scan(&st, &sj, &acct, &pj, &daily, &month, &task, &vel, &aDaily, &aMonth)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return policy.Snapshot{}, ErrNotFound
 	}
@@ -485,9 +549,15 @@ func (s *Store) Snapshot(ctx context.Context, agentID, taskID string) (policy.Sn
 		return policy.Snapshot{}, err
 	}
 	snap := policy.Snapshot{AgentID: agentID, Status: policy.Status(st),
-		DailySpent: money.Nanos(daily), TaskSpent: money.Nanos(task), VelocitySpent: money.Nanos(vel)}
-	if err := json.Unmarshal(sj, &snap.Scope); err != nil {
-		return policy.Snapshot{}, fmt.Errorf("agent %s: bad scope: %w", agentID, err)
+		DailySpent: money.Nanos(daily), MonthlySpent: money.Nanos(month), TaskSpent: money.Nanos(task), VelocitySpent: money.Nanos(vel),
+		AccountDailySpent: money.Nanos(aDaily), AccountMonthlySpent: money.Nanos(aMonth)}
+	if snap.Scope, err = s.decodeScope(agentID, sj); err != nil {
+		return policy.Snapshot{}, err
+	}
+	if pj != nil {
+		if err := json.Unmarshal(pj, &snap.Account); err != nil {
+			return policy.Snapshot{}, fmt.Errorf("account %s: bad policy: %w", acct, err)
+		}
 	}
 	return snap, nil
 }
@@ -495,22 +565,28 @@ func (s *Store) Snapshot(ctx context.Context, agentID, taskID string) (policy.Sn
 // ChargeReq counts one admitted request against the agent's windows.
 type ChargeReq struct {
 	HoldID  string // the funding hold; one charge per hold
-	AgentID string
+	AgentID string // its account's windows are counted too (read from the agent, not given)
 	TaskID  string
 	Amount  money.Nanos
-	Scope   policy.Scope // the limits to enforce
+	Scope   policy.Scope         // the agent's limits to enforce
+	Account policy.AccountPolicy // the account's limits to enforce
 }
 
-// Charge counts Amount against the daily window, the task window and the
-// velocity minute, all or none, and returns "" on success or the rule id that
-// refused ("budget_daily", "budget_task", "velocity").
+// Charge counts Amount against the velocity minute, the agent's task, day and
+// month windows and the account's day and month windows, all or none, and
+// returns "" on success or the rule id that refused, in the engine's order
+// (velocity, budget_task, budget_daily, budget_monthly, account_budget_daily,
+// account_budget_monthly).
 //
-// Each limit is one conditional statement, not a read followed by a write
+// Each window is one conditional statement, not a read followed by a write
 // (I5 for budgets): the upsert only changes the row when the new total still
-// fits, so N parallel requests cannot all pass a check that holds one. The
-// velocity sum spans many rows, which a row-level conditional cannot guard, so
-// that statement runs under a per-agent advisory lock taken in the same
-// transaction.
+// fits, so N parallel requests cannot all pass a check that holds one. A row
+// that is changed stays locked until the transaction ends, so the windows of
+// one agent or one account serialize their admissions. The velocity sum spans
+// many rows, which a row-level conditional cannot guard, so that statement
+// runs under a per-agent advisory lock taken in the same transaction.
+//
+// A limit of nil is no limit; a set limit, 0 included, is enforced.
 func (s *Store) Charge(ctx context.Context, c ChargeReq) (string, error) {
 	now := s.now()
 	amt := int64(c.Amount)
@@ -520,42 +596,69 @@ func (s *Store) Charge(ctx context.Context, c ChargeReq) (string, error) {
 	}
 	defer tx.Rollback(ctx)
 
-	if c.Scope.VelocityPerMinute > 0 {
+	// The account is the agent's own, read here so a caller cannot count a
+	// charge against another account.
+	var acct string
+	if err := tx.QueryRow(ctx, `SELECT account_id FROM agents WHERE id=$1`, c.AgentID).Scan(&acct); err != nil {
+		return "", fmt.Errorf("charge: agent %s: %w", c.AgentID, err)
+	}
+	vel := policy.EffectiveVelocity(c.Scope, c.Account)
+	if vel != nil {
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, c.AgentID); err != nil {
 			return "", err
 		}
 	}
-	window := func(key string, limit money.Nanos) (bool, error) {
-		var spent int64
-		err := tx.QueryRow(ctx, `INSERT INTO budget_windows (agent_id, window_key, spent_nanos)
-			SELECT $1::text, $2::text, $3::bigint WHERE ($4::bigint = 0 OR $3::bigint <= $4::bigint)
-			ON CONFLICT (agent_id, window_key) DO UPDATE
-			SET spent_nanos = budget_windows.spent_nanos + $3::bigint
-			WHERE $4::bigint = 0 OR budget_windows.spent_nanos + $3::bigint <= $4::bigint
-			RETURNING spent_nanos`, c.AgentID, key, amt, int64(limit)).Scan(&spent)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return false, nil
-		}
-		return err == nil, err
-	}
-	dk, tk := dayKey(now), taskKey(c.TaskID)
-	if ok, err := window(dk, c.Scope.DailyBudget); err != nil || !ok {
-		return policy.RuleBudgetDaily, err
-	}
-	if ok, err := window(tk, c.Scope.TaskBudget); err != nil || !ok {
-		return policy.RuleBudgetTask, err
-	}
-	tag, err := tx.Exec(ctx, `INSERT INTO budget_charges (hold_id, agent_id, day_key, task_key, amount_nanos, at)
-		SELECT $1::text, $2::text, $3::text, $4::text, $5::bigint, $6::timestamptz
-		WHERE $7::bigint = 0 OR (SELECT COALESCE(sum(amount_nanos), 0) FROM budget_charges WHERE agent_id=$2 AND at > $8::timestamptz) + $5::bigint <= $7::bigint`,
-		c.HoldID, c.AgentID, dk, tk, amt, now.UTC(), int64(c.Scope.VelocityPerMinute), now.Add(-velocityWindow).UTC())
+	dk, mk, tk := dayKey(now), monthKey(now), taskKey(c.TaskID)
+	// 1. velocity: the charge row itself, written only when the minute still fits.
+	tag, err := tx.Exec(ctx, `INSERT INTO budget_charges (hold_id, agent_id, account_id, day_key, month_key, task_key, amount_nanos, at)
+		SELECT $1::text, $2::text, $3::text, $4::text, $5::text, $6::text, $7::bigint, $8::timestamptz
+		WHERE $9::bigint IS NULL OR (SELECT COALESCE(sum(amount_nanos), 0) FROM budget_charges WHERE agent_id=$2 AND at > $10::timestamptz) + $7::bigint <= $9::bigint`,
+		c.HoldID, c.AgentID, acct, dk, mk, tk, amt, now.UTC(), limitArg(vel), now.Add(-velocityWindow).UTC())
 	if err != nil {
 		return "", err
 	}
 	if tag.RowsAffected() == 0 {
 		return policy.RuleVelocity, nil
 	}
+	window := func(table, owner, id, key string, limit *money.Nanos) (bool, error) {
+		var spent int64
+		err := tx.QueryRow(ctx, `INSERT INTO `+table+` (`+owner+`, window_key, spent_nanos)
+			SELECT $1::text, $2::text, $3::bigint WHERE ($4::bigint IS NULL OR $3::bigint <= $4::bigint)
+			ON CONFLICT (`+owner+`, window_key) DO UPDATE
+			SET spent_nanos = `+table+`.spent_nanos + $3::bigint
+			WHERE $4::bigint IS NULL OR `+table+`.spent_nanos + $3::bigint <= $4::bigint
+			RETURNING spent_nanos`, id, key, amt, limitArg(limit)).Scan(&spent)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		return err == nil, err
+	}
+	steps := []struct {
+		table, owner, id, key string
+		limit                 *money.Nanos
+		rule                  string
+	}{
+		{"budget_windows", "agent_id", c.AgentID, tk, policy.EffectiveTask(c.Scope, c.Account), policy.RuleBudgetTask},
+		{"budget_windows", "agent_id", c.AgentID, dk, c.Scope.DailyBudget, policy.RuleBudgetDaily},
+		{"budget_windows", "agent_id", c.AgentID, mk, c.Scope.MonthlyBudget, policy.RuleBudgetMonthly},
+		{"account_budget_windows", "account_id", acct, dk, c.Account.DailyBudget, policy.RuleAccountDaily},
+		{"account_budget_windows", "account_id", acct, mk, c.Account.MonthlyBudget, policy.RuleAccountMonthly},
+	}
+	for _, st := range steps {
+		if ok, err := window(st.table, st.owner, st.id, st.key, st.limit); err != nil || !ok {
+			return st.rule, err
+		}
+	}
 	return "", tx.Commit(ctx)
+}
+
+// limitArg is a limit as a SQL argument: NULL for no limit.
+func limitArg(l *money.Nanos) *int64 {
+	if l == nil {
+		return nil
+	}
+	v := int64(*l)
+	return &v
 }
 
 // CloseCharge corrects the windows once the real cost of a hold is known: the
@@ -577,12 +680,13 @@ func (s *Store) CloseCharge(ctx context.Context, holdID string, actual money.Nan
 // CloseChargeTx is CloseCharge inside the caller's transaction (it takes no
 // connection of its own).
 func (s *Store) CloseChargeTx(ctx context.Context, tx pgx.Tx, holdID string, actual money.Nanos) error {
-	var agent, dk, tk string
+	var agent, acct, dk, mk, tk string
 	var old int64
-	err := tx.QueryRow(ctx, `WITH o AS (SELECT hold_id, agent_id, day_key, task_key, amount_nanos AS old
+	err := tx.QueryRow(ctx, `WITH o AS (SELECT hold_id, agent_id, account_id, day_key, month_key, task_key, amount_nanos AS old
 			FROM budget_charges WHERE hold_id=$1 AND status='open' FOR UPDATE),
 		u AS (UPDATE budget_charges c SET status='closed', amount_nanos=$2::bigint FROM o WHERE c.hold_id=o.hold_id RETURNING c.hold_id)
-		SELECT o.agent_id, o.day_key, o.task_key, o.old FROM o JOIN u USING (hold_id)`, holdID, int64(actual)).Scan(&agent, &dk, &tk, &old)
+		SELECT o.agent_id, o.account_id, o.day_key, o.month_key, o.task_key, o.old FROM o JOIN u USING (hold_id)`, holdID, int64(actual)).
+		Scan(&agent, &acct, &dk, &mk, &tk, &old)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil // never charged, or already closed
 	}
@@ -590,9 +694,15 @@ func (s *Store) CloseChargeTx(ctx context.Context, tx pgx.Tx, holdID string, act
 		return err
 	}
 	if delta := int64(actual) - old; delta != 0 {
-		for _, k := range []string{dk, tk} {
+		for _, k := range []string{dk, mk, tk} {
 			if _, err := tx.Exec(ctx, `UPDATE budget_windows SET spent_nanos = spent_nanos + $3::bigint
 				WHERE agent_id=$1 AND window_key=$2`, agent, k, delta); err != nil {
+				return err
+			}
+		}
+		for _, k := range []string{dk, mk} {
+			if _, err := tx.Exec(ctx, `UPDATE account_budget_windows SET spent_nanos = spent_nanos + $3::bigint
+				WHERE account_id=$1 AND window_key=$2`, acct, k, delta); err != nil {
 				return err
 			}
 		}
@@ -608,18 +718,55 @@ func (s *Store) CloseChargeTx(ctx context.Context, tx pgx.Tx, holdID string, act
 // is, so a later return can free it.
 func (s *Store) RecordSpendTx(ctx context.Context, tx pgx.Tx, agentID, taskID, holdID string, amount money.Nanos) error {
 	now := s.now()
-	dk, tk := dayKey(now), taskKey(taskID)
-	if _, err := tx.Exec(ctx, `INSERT INTO budget_charges (hold_id, agent_id, day_key, task_key, amount_nanos, at)
-		VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (hold_id) DO NOTHING`, holdID, agentID, dk, tk, int64(amount), now.UTC()); err != nil {
+	dk, mk, tk := dayKey(now), monthKey(now), taskKey(taskID)
+	var acct string
+	if err := tx.QueryRow(ctx, `SELECT account_id FROM agents WHERE id=$1`, agentID).Scan(&acct); err != nil {
+		return fmt.Errorf("record spend: agent %s: %w", agentID, err)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO budget_charges (hold_id, agent_id, account_id, day_key, month_key, task_key, amount_nanos, at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (hold_id) DO NOTHING`, holdID, agentID, acct, dk, mk, tk, int64(amount), now.UTC()); err != nil {
 		return err
 	}
-	for _, k := range []string{dk, tk} {
+	for _, k := range []string{dk, mk, tk} {
 		if _, err := tx.Exec(ctx, `INSERT INTO budget_windows (agent_id, window_key, spent_nanos) VALUES ($1,$2,$3)
 			ON CONFLICT (agent_id, window_key) DO UPDATE SET spent_nanos = budget_windows.spent_nanos + $3`, agentID, k, int64(amount)); err != nil {
 			return err
 		}
 	}
+	for _, k := range []string{dk, mk} {
+		if _, err := tx.Exec(ctx, `INSERT INTO account_budget_windows (account_id, window_key, spent_nanos) VALUES ($1,$2,$3)
+			ON CONFLICT (account_id, window_key) DO UPDATE SET spent_nanos = account_budget_windows.spent_nanos + $3`, acct, k, int64(amount)); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// ---- account policy ----
+
+// AccountPolicy returns the policy of an account; ok is false when it has none.
+func (s *Store) AccountPolicy(ctx context.Context, accountID string) (p policy.AccountPolicy, ok bool, err error) {
+	var pj []byte
+	err = s.pool.QueryRow(ctx, `SELECT policy FROM account_policies WHERE account_id=$1`, accountID).Scan(&pj)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return p, false, nil
+	}
+	if err != nil {
+		return p, false, err
+	}
+	return p, true, json.Unmarshal(pj, &p)
+}
+
+// SetAccountPolicy replaces an account's policy. The next request of any of
+// its agents is judged by it.
+func (s *Store) SetAccountPolicy(ctx context.Context, accountID string, p policy.AccountPolicy) error {
+	pj, err := json.Marshal(p)
+	if err != nil {
+		return err
+	}
+	_, err = s.pool.Exec(ctx, `INSERT INTO account_policies (account_id, policy) VALUES ($1,$2)
+		ON CONFLICT (account_id) DO UPDATE SET policy=$2, updated_at=now()`, accountID, pj)
+	return err
 }
 
 // ---- decision log ----
