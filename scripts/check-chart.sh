@@ -86,6 +86,9 @@ must_fail vault "consoleApi.audience is required" --set consoleApi.audience=
 must_fail vault "consoleApi.tenants is required" --set consoleApi.tenants=null
 must_fail vault "consoleApi.origins" --set 'consoleApi.origins={*}'
 must_fail vault "consoleApi.origins" --set 'consoleApi.origins={http://console.example.invalid}'
+must_fail vault "consoleApi.origins" --set 'consoleApi.origins={http://localhost.evil.com}'
+helm template t "$chart" -f "$chart/ci/vault-values.yaml" --set 'consoleApi.origins={http://localhost:5173}' >/dev/null ||
+  bad "consoleApi.origins http://localhost:5173 does not render"
 must_fail vault "networkPolicy.egress.identityProvider is required" --set networkPolicy.egress.identityProvider=null
 # Payments on a chain without the Vault settings: there is no other signer.
 must_fail sim "vault.url is required with payments on anvil" --set payments.network=anvil,paidtool.network=anvil,chain.rpcUrl=http://anvil:8545,networkPolicy.enabled=false

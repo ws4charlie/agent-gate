@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io/fs"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -85,9 +86,41 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) ([]string, error) {
 // from the start, since a failure part-way leaves earlier statements applied.
 const noTxMarker = "-- agentgate:no-transaction"
 
+// noTxStmt is the only kind of statement a no-transaction migration may
+// hold: dropping or concurrently building one index, both safe to rerun.
+var noTxStmt = regexp.MustCompile(`(?is)^\s*(DROP\s+INDEX\s+(CONCURRENTLY\s+)?IF\s+EXISTS\s|CREATE\s+(UNIQUE\s+)?INDEX\s+CONCURRENTLY\s)[^;]*;\s*$`)
+
+// noTxStatements says whether body is a no-transaction migration and, if so,
+// returns its statements. A marker line that is not exact (a CR, extra text)
+// is an error, so such a file never runs some other way by accident; so is
+// any statement that is not a rerunnable index statement.
+func noTxStatements(body string) ([]string, bool, error) {
+	first, _, _ := strings.Cut(body, "\n")
+	if !strings.Contains(first, "agentgate:no-transaction") {
+		return nil, false, nil
+	}
+	if first != noTxMarker || strings.Contains(body, "\r") {
+		return nil, true, fmt.Errorf("no-transaction marker: the first line must be exactly %q, with LF line ends (no CR)", noTxMarker)
+	}
+	stmts := splitStatements(body)
+	if len(stmts) == 0 {
+		return nil, true, fmt.Errorf("no-transaction migration has no statement")
+	}
+	for _, s := range stmts {
+		if !noTxStmt.MatchString(s) {
+			return nil, true, fmt.Errorf("no-transaction migration may hold only DROP INDEX [CONCURRENTLY] IF EXISTS and CREATE [UNIQUE] INDEX CONCURRENTLY statements, not: %s", strings.TrimSpace(s))
+		}
+	}
+	return stmts, true, nil
+}
+
 func applyOne(ctx context.Context, conn *pgxpool.Conn, version, body string) error {
-	if strings.HasPrefix(body, noTxMarker+"\n") {
-		for _, stmt := range splitStatements(body) {
+	stmts, noTx, err := noTxStatements(body)
+	if err != nil {
+		return err
+	}
+	if noTx {
+		for _, stmt := range stmts {
 			if _, err := conn.Exec(ctx, stmt, pgx.QueryExecModeSimpleProtocol); err != nil {
 				return err
 			}

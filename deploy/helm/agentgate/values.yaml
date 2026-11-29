@@ -145,6 +145,9 @@ consoleApi:
   # required when enabled: tenant id -> Gate account ids it may see
   tenants: {}                  # e.g. {acme: [6f1c2b3a-...]}
   origins: []                  # console origins allowed by CORS, exact https origins
+  # Hosts besides the issuer's that its jwks_uri may name (AG_CONSOLE_API_JWKS_HOSTS);
+  # empty: the issuer's own host only. The IdP is always reached over https, no redirects.
+  jwksHosts: []
   lowBalanceUSD: ""            # AG_CONSOLE_API_LOW_BALANCE_USD; empty: no alert
   # Who may call it (with networkPolicy.enabled). Default: any pod in the release namespace.
   ingressFrom:

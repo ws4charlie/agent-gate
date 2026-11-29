@@ -108,7 +108,12 @@ func decodeCursor(s string) (*cursor, error) {
 	if !ok || err != nil || id == "" || len(id) > 200 {
 		return nil, fmt.Errorf("bad cursor")
 	}
-	return &cursor{At: time.UnixMicro(n).UTC(), ID: id}, nil
+	at := time.UnixMicro(n).UTC()
+	// Only a time a page could have ended on: keeps Postgres' timestamp range out of reach.
+	if at.Year() < 2000 || at.Year() > 2999 {
+		return nil, fmt.Errorf("bad cursor")
+	}
+	return &cursor{At: at, ID: id}, nil
 }
 
 func (s *Server) parsePaymentFilter(r *http.Request) (paymentFilter, error) {

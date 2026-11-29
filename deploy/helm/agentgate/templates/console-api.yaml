@@ -7,7 +7,7 @@
 {{- if not $accts }}{{ fail (printf "consoleApi.tenants.%s has no account" $id) }}{{ end }}
 {{- end }}
 {{- range $c.origins }}
-{{- if or (eq . "*") (hasSuffix "/" .) (not (or (hasPrefix "https://" .) (hasPrefix "http://localhost" .))) }}
+{{- if or (eq . "*") (hasSuffix "/" .) (not (or (hasPrefix "https://" .) (eq . "http://localhost") (hasPrefix "http://localhost:" .))) }}
 {{- fail (printf "consoleApi.origins: %q must be an exact https origin such as https://console.example.com" .) }}
 {{- end }}
 {{- end }}
@@ -72,6 +72,9 @@ spec:
             - {name: AG_CONSOLE_API_TENANT_CLAIM, value: {{ $c.tenantClaim | quote }}}
             - {name: AG_CONSOLE_API_TENANTS, value: /etc/agentgate/console-api/tenants.json}
             - {name: AG_CONSOLE_API_ORIGINS, value: {{ join "," $c.origins | quote }}}
+            {{- with $c.jwksHosts }}
+            - {name: AG_CONSOLE_API_JWKS_HOSTS, value: {{ join "," . | quote }}}
+            {{- end }}
             {{- with $c.lowBalanceUSD }}
             - {name: AG_CONSOLE_API_LOW_BALANCE_USD, value: {{ . | quote }}}
             {{- end }}

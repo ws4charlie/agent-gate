@@ -28,28 +28,64 @@ type testIdP struct {
 	pub      []jose.JSONWebKey
 	key      map[string]any // kid -> private key
 	jwksHits int
+	// Faults, set by a test: jwksMode is "" (serve), "hang" (block until the
+	// test ends), "fail" (HTTP 500) or "redirect" (302 to redirectTo);
+	// discoveryJWKS overrides the jwks_uri discovery names, and
+	// discoveryRedirect answers discovery with a 302.
+	jwksMode, redirectTo, discoveryJWKS, discoveryRedirect string
+	release                                                chan struct{}
 }
 
 func newIdP(t testing.TB) *testIdP {
 	t.Helper()
-	idp := &testIdP{t: t, key: map[string]any{}}
+	idp := &testIdP{t: t, key: map[string]any{}, release: make(chan struct{})}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
-		json.NewEncoder(w).Encode(map[string]string{"issuer": idp.srv.URL, "jwks_uri": idp.srv.URL + "/jwks"})
+		idp.mu.Lock()
+		jwks, redir := idp.discoveryJWKS, idp.discoveryRedirect
+		idp.mu.Unlock()
+		if redir != "" {
+			http.Redirect(w, r, redir, http.StatusFound)
+			return
+		}
+		if jwks == "" {
+			jwks = idp.srv.URL + "/jwks"
+		}
+		json.NewEncoder(w).Encode(map[string]string{"issuer": idp.srv.URL, "jwks_uri": jwks})
 	})
 	mux.HandleFunc("/jwks", func(w http.ResponseWriter, r *http.Request) {
 		idp.mu.Lock()
-		defer idp.mu.Unlock()
 		idp.jwksHits++
-		json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: idp.pub})
+		mode, to := idp.jwksMode, idp.redirectTo
+		keys := jose.JSONWebKeySet{Keys: idp.pub}
+		idp.mu.Unlock()
+		switch mode {
+		case "hang":
+			select {
+			case <-idp.release:
+			case <-r.Context().Done():
+			}
+			return
+		case "fail":
+			http.Error(w, "down", http.StatusInternalServerError)
+			return
+		case "redirect":
+			http.Redirect(w, r, to, http.StatusFound)
+			return
+		}
+		json.NewEncoder(w).Encode(keys)
 	})
 	idp.srv = httptest.NewServer(mux)
-	t.Cleanup(idp.srv.Close)
+	t.Cleanup(func() { close(idp.release); idp.srv.Close() })
 	idp.addRSA("k1")
 	return idp
 }
 
 func (idp *testIdP) issuer() string { return idp.srv.URL }
+
+func (idp *testIdP) set(f func(*testIdP)) { idp.mu.Lock(); f(idp); idp.mu.Unlock() }
+
+func (idp *testIdP) hits() int { idp.mu.Lock(); defer idp.mu.Unlock(); return idp.jwksHits }
 
 // addRSA makes an RSA key, publishes it with alg RS256 and keeps it to sign.
 func (idp *testIdP) addRSA(kid string) {

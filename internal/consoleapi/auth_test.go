@@ -1,8 +1,12 @@
 package consoleapi
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -143,5 +147,44 @@ func TestParseTenants(t *testing.T) {
 		if _, err := ParseTenants([]byte(bad)); err == nil {
 			t.Errorf("%s accepted", bad)
 		}
+	}
+}
+
+// A refused token is logged at Debug with its reason, never the token; at
+// Info there is one summary line a minute with the count.
+func TestRefusedTokenLogging(t *testing.T) {
+	idp := newIdP(t)
+	var buf bytes.Buffer
+	s, err := New(Config{Verifier: newTestVerifier(t, idp), Tenants: testTenants,
+		Log: slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	s.now = func() time.Time { return now }
+	h := s.Handler()
+	bad := idp.sign("k1", jose.RS256, func() map[string]any { c := idp.claims("acme"); c["aud"] = "other"; return c }())
+	for i := 0; i < 5; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/console/v1/me", nil)
+		req.Header.Set("Authorization", "Bearer "+bad)
+		h.ServeHTTP(httptest.NewRecorder(), req)
+	}
+	out := buf.String()
+	if n := strings.Count(out, "level=INFO"); n != 1 {
+		t.Errorf("%d Info lines for 5 refusals in a minute, want 1:\n%s", n, out)
+	}
+	if n := strings.Count(out, "level=DEBUG"); n != 5 {
+		t.Errorf("%d Debug lines, want 5", n)
+	}
+	sig := bad[strings.LastIndex(bad, ".")+1:]
+	if strings.Contains(out, bad) || strings.Contains(out, sig) || strings.Contains(out, strings.Split(bad, ".")[1]) {
+		t.Errorf("the log holds the raw token:\n%s", out)
+	}
+	now = now.Add(61 * time.Second)
+	req := httptest.NewRequest(http.MethodGet, "/console/v1/me", nil)
+	req.Header.Set("Authorization", "Bearer "+bad)
+	h.ServeHTTP(httptest.NewRecorder(), req)
+	if !strings.Contains(buf.String(), "count=5") {
+		t.Errorf("the next summary does not count the 5 refusals since the last:\n%s", buf.String())
 	}
 }

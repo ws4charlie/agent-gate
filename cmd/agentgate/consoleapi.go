@@ -27,6 +27,7 @@ const (
 	EnvConsoleAPITenants     = "AG_CONSOLE_API_TENANTS"
 	EnvConsoleAPIOrigins     = "AG_CONSOLE_API_ORIGINS"
 	EnvConsoleAPILowBalance  = "AG_CONSOLE_API_LOW_BALANCE_USD"
+	EnvConsoleAPIJWKSHosts   = "AG_CONSOLE_API_JWKS_HOSTS"
 )
 
 // consoleAPICmd is `agentgate console-api`: the product console's read API.
@@ -42,6 +43,7 @@ func consoleAPICmd(ctx context.Context, args []string, stdout io.Writer) error {
 	tenantsPath := c.fs.String("tenants", os.Getenv(EnvConsoleAPITenants), "JSON file mapping tenant ids to Gate account ids (required; default $"+EnvConsoleAPITenants+")")
 	origins := c.fs.String("origins", os.Getenv(EnvConsoleAPIOrigins), "console origins allowed by CORS, comma-separated, exact (default $"+EnvConsoleAPIOrigins+")")
 	lowBalance := c.fs.String("low-balance-usd", os.Getenv(EnvConsoleAPILowBalance), "alert when an account's available balance is below this (default $"+EnvConsoleAPILowBalance+"; empty: off)")
+	jwksHosts := c.fs.String("jwks-hosts", os.Getenv(EnvConsoleAPIJWKSHosts), "hosts besides the issuer's that its jwks_uri may name, comma-separated (default $"+EnvConsoleAPIJWKSHosts+"; empty: the issuer's host only)")
 	logFormat := c.fs.String("log-format", envOr("AG_LOG_FORMAT", "text"), "log format on stderr: text or json")
 	if err := c.fs.Parse(args); err != nil {
 		return err
@@ -57,7 +59,7 @@ func consoleAPICmd(ctx context.Context, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	ver, err := consoleapi.NewVerifier(strings.TrimSpace(*issuer), strings.TrimSpace(*audience), nil)
+	ver, err := consoleapi.NewVerifier(strings.TrimSpace(*issuer), strings.TrimSpace(*audience), nil, csv(*jwksHosts)...)
 	if err != nil {
 		return err
 	}

@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"io"
@@ -384,6 +385,9 @@ func TestPaymentsBounds(t *testing.T) {
 		{"from=yesterday", 400},
 		{"agent=" + strings.Repeat("a", 201), 400},
 		{"tenant=globex", 400}, {"rail=x402&rail=bank", 400},
+		// A cursor whose time Postgres could not hold: 400, never a 500.
+		{"cursor=" + base64.RawURLEncoding.EncodeToString([]byte("9223372036854775807|x402:1")), 400},
+		{"cursor=" + base64.RawURLEncoding.EncodeToString([]byte("-62135596800000000|x402:1")), 400},
 	} {
 		if code, body := r.get("/console/v1/payments?"+c.q, tok); code != c.want {
 			t.Errorf("payments?%s: HTTP %d, want %d: %s", c.q, code, c.want, body)
@@ -438,10 +442,21 @@ func TestCORS(t *testing.T) {
 
 func TestHealthAndReady(t *testing.T) {
 	r := newRig(t)
-	for _, p := range []string{"/healthz", "/readyz"} {
-		if code, body := r.get(p, ""); code != 200 {
-			t.Errorf("%s: HTTP %d %s", p, code, body)
+	if code, body := r.get("/healthz", ""); code != 200 {
+		t.Errorf("/healthz: HTTP %d %s", code, body)
+	}
+	// /readyz never waits for the IdP: the first call starts loading the keys
+	// in the background and says 503; a later one says ready.
+	ready := false
+	for i := 0; i < 40 && !ready; i++ {
+		code, _ := r.get("/readyz", "")
+		ready = code == 200
+		if !ready {
+			time.Sleep(50 * time.Millisecond)
 		}
+	}
+	if !ready {
+		t.Error("/readyz never became ready")
 	}
 	if code, _ := r.get("/console/v1/nothing", r.idp.token("acme")); code != 404 {
 		t.Errorf("unknown endpoint: HTTP %d", code)

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -44,6 +45,29 @@ type Server struct {
 	cfg  Config
 	pool *pgxpool.Pool
 	now  func() time.Time
+
+	refusedMu   sync.Mutex
+	refused     int       // tokens refused since the last summary line
+	refusedLast time.Time // when the last summary line was written
+}
+
+// refusalSummary is how often a refused-token summary is logged at Info.
+const refusalSummary = time.Minute
+
+// noteRefusal logs a refused token: the reason at Debug (never the token),
+// and at Info at most one line a minute with the count, so a client
+// replaying a bad token cannot flood the log.
+func (s *Server) noteRefusal(err error) {
+	s.cfg.Log.Debug("console-api: token refused", "reason", err)
+	s.refusedMu.Lock()
+	defer s.refusedMu.Unlock()
+	s.refused++
+	now := s.now()
+	if now.Sub(s.refusedLast) < refusalSummary {
+		return
+	}
+	s.cfg.Log.Info("console-api: tokens refused", "count", s.refused, "window", refusalSummary.String(), "last_reason", err)
+	s.refused, s.refusedLast = 0, now
 }
 
 func New(cfg Config, pool *pgxpool.Pool) (*Server, error) {
@@ -128,7 +152,8 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, "not_ready", "database unreachable")
 		return
 	}
-	if err := s.cfg.Verifier.Ready(ctx); err != nil {
+	// Never waits for the IdP: Ready only reports whether keys are loaded.
+	if err := s.cfg.Verifier.Ready(); err != nil {
 		writeErr(w, http.StatusServiceUnavailable, "not_ready", "identity provider keys unavailable")
 		return
 	}
@@ -183,7 +208,7 @@ func (s *Server) authed(min Role, h func(http.ResponseWriter, *http.Request, Pri
 		}
 		claims, err := s.cfg.Verifier.Verify(r.Context(), raw)
 		if err != nil {
-			s.cfg.Log.Info("console-api: token refused", "err", err)
+			s.noteRefusal(err)
 			w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
 			writeErr(w, http.StatusUnauthorized, "invalid_token", "the token is not valid")
 			return
