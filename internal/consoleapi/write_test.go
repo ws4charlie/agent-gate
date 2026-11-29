@@ -121,6 +121,9 @@ func TestWriteRoles(t *testing.T) {
 			if res.code != c.want {
 				t.Errorf("%s as %s: HTTP %d, want %d: %s", w.name, c.name, res.code, c.want, res.body)
 			}
+			if c.want == 403 && c.name != "unknown tenant" && !strings.Contains(res.body, "Operator or Admin") {
+				t.Errorf("%s as %s: the refusal does not say who may: %s", w.name, c.name, res.body)
+			}
 			want := 0
 			if c.want == 200 {
 				want = 1

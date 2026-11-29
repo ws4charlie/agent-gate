@@ -235,7 +235,11 @@ func (s *Server) authed(min Role, h func(http.ResponseWriter, *http.Request, Pri
 		}
 		p.Accounts = accts
 		if !allows(p, min) {
-			writeErr(w, http.StatusForbidden, "forbidden", "your role may not read this")
+			msg := "your role may not read this"
+			if min != RoleViewer {
+				msg = "changes need the Operator or Admin role"
+			}
+			writeErr(w, http.StatusForbidden, "forbidden", msg)
 			return
 		}
 		h(w, r.WithContext(withPrincipal(r.Context(), p)), p)
