@@ -81,6 +81,26 @@ spec:
             {{- with $c.lowBalanceUSD }}
             - {name: AG_CONSOLE_API_LOW_BALANCE_USD, value: {{ . | quote }}}
             {{- end }}
+            {{- if include "agentgate.consoleWallet" . }}
+            # Gate's wallet, read from the chain: its address and the RPC
+            # (the URL from its Secret when it carries a key). No key.
+            {{- $w := .Values.consoleApi.wallet }}
+            - {name: AG_CONSOLE_API_WALLET_NETWORK, value: {{ .Values.payments.network | quote }}}
+            - {name: AG_VAULT_WALLET_ADDRESS, value: {{ .Values.vault.walletAddress | quote }}}
+            {{- include "agentgate.rpcEnv" . | nindent 12 }}
+            {{- if eq .Values.payments.network "anvil" }}
+            - {name: AG_CONSOLE_API_WALLET_USDC, value: {{ $w.usdc | default .Values.paidtool.token | quote }}}
+            {{- end }}
+            {{- with $w.ttl }}
+            - {name: AG_CONSOLE_API_WALLET_TTL, value: {{ . | quote }}}
+            {{- end }}
+            {{- with $w.minUSD }}
+            - {name: AG_CONSOLE_API_WALLET_MIN_USD, value: {{ . | quote }}}
+            {{- end }}
+            {{- with $w.minGasETH }}
+            - {name: AG_CONSOLE_API_WALLET_MIN_GAS_ETH, value: {{ . | quote }}}
+            {{- end }}
+            {{- end }}
             {{- if $vault }}
             # Only whether Gate signs through QuorumVault, and its client
             # certificate's expiry: the certificate alone is mounted, no key.

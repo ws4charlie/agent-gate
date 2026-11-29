@@ -149,6 +149,16 @@ consoleApi:
   # empty: the issuer's own host only. The IdP is always reached over https, no redirects.
   jwksHosts: []
   lowBalanceUSD: ""            # AG_CONSOLE_API_LOW_BALANCE_USD; empty: no alert
+  # Gate's own wallet on chain (GET /console/v1/wallet and a low_balance
+  # alert): the console API reads vault.walletAddress's balances over the
+  # chain RPC (chain.*), cached. Needs payments on anvil or base-sepolia;
+  # with networkPolicy.enabled it gets networkPolicy.egress.chainRpc.
+  wallet:
+    enabled: false
+    usdc: ""                   # anvil: the USDC token address; default paidtool.token. base-sepolia: Circle's, leave empty
+    ttl: ""                    # AG_CONSOLE_API_WALLET_TTL, default 30s
+    minUSD: ""                 # AG_CONSOLE_API_WALLET_MIN_USD, default 1; "0": no USDC alert
+    minGasETH: ""              # AG_CONSOLE_API_WALLET_MIN_GAS_ETH; empty: no gas alert
   # true: reads only (AG_CONSOLE_API_READ_ONLY): no write endpoints, no
   # read-write database session. Writes need Operator or Admin and If-Match.
   readOnly: false

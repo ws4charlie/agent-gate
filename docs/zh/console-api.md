@@ -22,6 +22,7 @@ Console API 是产品控制台（allowra-console）读取数据的接口。它�
 - `payments`：两个通道上的所有付款，最新的在前，分页返回，带 Gate 的决定和 QuorumVault 的答复。
 - `policies`：一个 agent 或一个账户当前生效的限额和白名单。
 - `vault/status`：Gate 自己记录的、经 QuorumVault 签名的情况。不调用任何 Vault 接口。
+- `wallet`：Gate 自己的钱包（QuorumVault MPC 热分片 1）在链上有多少：USDC 和 gas。见下文。
 
 每页最多 200 行，时间范围最多 92 天。
 
@@ -45,6 +46,14 @@ Operator 或 Admin 可以停用和恢复 agent、改名，以及替换它的策�
 
 批准后冻结的钱保持不动，agent 用同一个 `Idempotency-Key` 重发的请求只执行一次，其他规则照样检查。拒绝会释放冻结的钱，不付任何款。这和 `agentgate approve allow|deny` 是同一个队列、同样的效果。一个人不能决定自己发起的请求；目前没有请求记录发起它的人，所以这项检查已经就位，但还没有可比对的对象。
 
+## Gate 的钱包
+
+`GET /console/v1/wallet` 直接从链上读取 Gate 付款用的钱包，不经过 Vault：地址、链（CAIP-2）、USDC 余额和原生币（gas）余额。一次读取保留 30 秒，这段时间里所有请求共用它，所以开很多个控制台也只对节点发一次请求。读取失败时，显示上一次成功的值，带 `stale: true` 和读取时间；如果从来没有读成功过，返回 503 `chain_unavailable`。节点报告的链和配置的不一样，也算读取失败。
+
+总览用同一次读取给 “Gate wallet” 发 `low_balance` 告警：USDC 低于 1 美元（`AG_CONSOLE_API_WALLET_MIN_USD`），或 gas 低于 `AG_CONSOLE_API_WALLET_MIN_GAS_ETH`（默认关闭：Gate 只签付款授权，gas 由卖方的 facilitator 付）。
+
+钱包是 Gate 的，不属于某个客户，所以每个租户看到的是同一个。设置 `AG_CONSOLE_API_WALLET_NETWORK`（anvil 或 base-sepolia）、`AG_VAULT_WALLET_ADDRESS` 和 `AG_RPC_URL`，在 anvil 上再设代币地址 `AG_CONSOLE_API_WALLET_USDC`。RPC URL 从不写进日志。在 Helm 里打开 `consoleApi.wallet.enabled`。
+
 ## 运行
 
-设置签发方、受众、租户文件和控制台的来源地址；`.env.example` 列出了全部设置。在 Kubernetes 里，在 Helm chart 中打开 `consoleApi.enabled`。这会加一个 Deployment，带自己的 Service 和 NetworkPolicy，只允许访问 DNS、Postgres 和身份提供方。
+设置签发方、受众、租户文件和控制台的来源地址；`.env.example` 列出了全部设置。在 Kubernetes 里，在 Helm chart 中打开 `consoleApi.enabled`。这会加一个 Deployment，带自己的 Service 和 NetworkPolicy，只允许访问 DNS、Postgres 和身份提供方；打开 `consoleApi.wallet.enabled` 时还能访问链的 RPC。

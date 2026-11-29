@@ -58,9 +58,28 @@ capi=$(awk '/^kind: Deployment$/{d=1; buf=""} d{buf=buf"\n"$0} /^---$/{if (d && 
 for v in AG_CONSOLE_API_ISSUER AG_CONSOLE_API_AUDIENCE AG_CONSOLE_API_TENANTS AG_CONSOLE_API_ORIGINS AG_VAULT_URL AG_VAULT_CERT DATABASE_URL; do
   grep -q "name: $v" <<<"$capi" || bad "console-api: $v is not set"
 done
-for v in AG_VAULT_KEY AG_VAULT_CA AG_VAULT_CLIENT_SECRET_FILE AG_GATE_CRED AG_PAYMENTS tls.key client_secret; do
-  if grep -q "$v" <<<"$capi"; then bad "console-api: gets $v"; fi
+for v in AG_VAULT_KEY AG_VAULT_CA AG_VAULT_CLIENT_SECRET_FILE AG_GATE_CRED AG_PAYMENTS tls.key client_secret AG_RPC_URL WALLET; do
+  if grep -q "$v" <<<"$capi"; then bad "console-api: gets $v (consoleApi.wallet is off)"; fi
 done
+# consoleApi.wallet: the console API reads Gate's wallet over the chain RPC
+# (from its Secret), with the chain RPC egress; off, it gets neither.
+# doc <file> <kind> <name>: one rendered object.
+doc() { awk -v k="$2" -v n="$3" '/^---$/{if (kind==k && named) print buf; buf=""; kind=""; named=0; next} {buf=buf"\n"$0} /^kind: /{kind=$2} $0 ~ "^  name: "n"$"{named=1} END{if (kind==k && named) print buf}' "$1"; }
+helm template t "$chart" -f "$chart/ci/vault-values.yaml" --set consoleApi.wallet.enabled=true,paidtool.token=0x00000000000000000000000000000000000000aa,consoleApi.wallet.minGasETH=0.001 > "$tmp/wallet.yaml" ||
+  bad "consoleApi.wallet.enabled does not render"
+wdep=$(doc "$tmp/wallet.yaml" Deployment t-agentgate-console-api)
+for v in 'AG_CONSOLE_API_WALLET_NETWORK, value: "anvil"' 'AG_VAULT_WALLET_ADDRESS, value: "0x0000000000000000000000000000000000000001"' \
+  'secretKeyRef: {name: "agentgate-rpc", key: "AG_RPC_URL"}' 'AG_CONSOLE_API_WALLET_USDC, value: "0x00000000000000000000000000000000000000aa"' \
+  'AG_CONSOLE_API_WALLET_MIN_GAS_ETH, value: "0.001"'; do
+  grep -qF "$v" <<<"$wdep" || bad "consoleApi.wallet: console-api lacks $v"
+done
+for v in AG_VAULT_KEY AG_VAULT_CA AG_VAULT_CLIENT_SECRET_FILE AG_GATE_CRED AG_PAYMENTS tls.key client_secret AG_FACILITATOR_KEY; do
+  if grep -q "$v" <<<"$wdep"; then bad "consoleApi.wallet: console-api gets $v"; fi
+done
+doc "$tmp/wallet.yaml" NetworkPolicy t-agentgate-console-api | grep -q 'port: 8545' || bad "consoleApi.wallet: the console-api NetworkPolicy has no chain RPC egress"
+if doc "$tmp/vault.yaml" NetworkPolicy t-agentgate-console-api | grep -q 'port: 8545'; then bad "console-api NetworkPolicy reaches the chain RPC with consoleApi.wallet off"; fi
+helm template t "$chart" -f "$chart/ci/vault-values.yaml" --set consoleApi.wallet.enabled=true,consoleApi.wallet.usdc=0x00000000000000000000000000000000000000bb |
+  grep -qF 'AG_CONSOLE_API_WALLET_USDC, value: "0x00000000000000000000000000000000000000bb"' || bad "consoleApi.wallet.usdc is not rendered"
 
 # Each validation refuses a bad setting with its own message.
 # must_fail <base: sim|vault> <expected message part> <helm args...>
@@ -92,6 +111,10 @@ must_fail vault "consoleApi.origins" --set 'consoleApi.origins={http://localhost
 helm template t "$chart" -f "$chart/ci/vault-values.yaml" --set 'consoleApi.origins={http://localhost:5173}' >/dev/null ||
   bad "consoleApi.origins http://localhost:5173 does not render"
 must_fail vault "networkPolicy.egress.identityProvider is required" --set networkPolicy.egress.identityProvider=null
+must_fail vault "consoleApi.wallet.usdc (or paidtool.token) is required" --set consoleApi.wallet.enabled=true
+must_fail vault "consoleApi.wallet.usdc must be a 0x address" --set consoleApi.wallet.enabled=true,consoleApi.wallet.usdc=usdc
+must_fail vault "networkPolicy.egress.chainRpc is required" --set consoleApi.wallet.enabled=true,paidtool.token=0x00000000000000000000000000000000000000aa,networkPolicy.egress.chainRpc=null
+must_fail vault "needs payments.enabled on anvil or base-sepolia" --set consoleApi.wallet.enabled=true,payments.enabled=false
 # Payments on a chain without the Vault settings: there is no other signer.
 must_fail sim "vault.url is required with payments on anvil" --set payments.network=anvil,paidtool.network=anvil,chain.rpcUrl=http://anvil:8545,networkPolicy.enabled=false
 must_fail sim "gateCred.existingSecret is required" --set networkPolicy.enabled=false,payments.network=base-sepolia,payments.paidtoolTools=null,chain.rpcUrl=http://rpc,vault.url=u,vault.walletId=w,vault.walletAddress=a,vault.tokenUrl=t,vault.clientId=c,vault.audience=q,vault.existingSecret=s

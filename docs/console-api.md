@@ -22,6 +22,7 @@ Another claim names the user's tenant, and a small file maps each tenant to the 
 - `payments`: every payment on both rails, newest first, a page at a time, with Gate's decision and QuorumVault's answer.
 - `policies`: the limits and allowlists in force for one agent or one account.
 - `vault/status`: what Gate itself recorded about signing through QuorumVault. It calls no Vault endpoint.
+- `wallet`: what Gate's own wallet (QuorumVault MPC hot shard 1) holds on chain: its USDC and its gas. See below.
 
 Pages hold at most 200 rows and cover at most 92 days.
 
@@ -45,6 +46,14 @@ Only the Approver role decides: `POST /console/v1/approvals/{id}/allow` or `/den
 
 An allow keeps the hold, and the agent's replay with the same `Idempotency-Key` runs once, still subject to every other rule. A deny releases the hold and nothing is paid. This is the same queue and the same effect as `agentgate approve allow|deny`. A person may not decide a request they caused; today no request records a human requester, so the check is in place but compares against no one.
 
+## Gate's wallet
+
+`GET /console/v1/wallet` reads the wallet Gate pays from straight from the chain, not from Vault: its address, the chain (CAIP-2), the USDC balance and the native (gas) balance. One read is kept for 30 seconds and shared by every request in that time, so many open consoles cost one call to the node. If a read fails, the last good value is shown with `stale: true` and the time it was read; if no read has ever worked, the answer is 503 `chain_unavailable`. A node that reports a different chain than the one configured counts as a failed read.
+
+The overview raises a `low_balance` alert for "Gate wallet" from the same read: when USDC is below $1 (`AG_CONSOLE_API_WALLET_MIN_USD`), or gas is below `AG_CONSOLE_API_WALLET_MIN_GAS_ETH` (off unless set: Gate signs payment authorizations, and the seller's facilitator pays the gas).
+
+The wallet is Gate's, not a customer's, so every tenant sees the same one. Set `AG_CONSOLE_API_WALLET_NETWORK` (anvil or base-sepolia), `AG_VAULT_WALLET_ADDRESS` and `AG_RPC_URL`, and on anvil the token address `AG_CONSOLE_API_WALLET_USDC`. The RPC URL is never logged. In Helm, set `consoleApi.wallet.enabled`.
+
 ## Running it
 
-Set the issuer, the audience, the tenants file and the console's origin; `.env.example` lists every setting. In Kubernetes, set `consoleApi.enabled` in the Helm chart. That adds a Deployment with its own Service and NetworkPolicy, which may reach only DNS, Postgres and the identity provider.
+Set the issuer, the audience, the tenants file and the console's origin; `.env.example` lists every setting. In Kubernetes, set `consoleApi.enabled` in the Helm chart. That adds a Deployment with its own Service and NetworkPolicy, which may reach only DNS, Postgres and the identity provider, and the chain RPC when `consoleApi.wallet.enabled` is set.

@@ -38,14 +38,18 @@ type Config struct {
 	// read only for its expiry. Both are optional.
 	VaultConfigured bool
 	VaultCertFile   string
-	Log             *slog.Logger
+	// Wallet is Gate's own wallet, read from the chain (GET /wallet and the
+	// overview's low_balance alert); nil: /wallet answers 503 not_configured.
+	Wallet *WalletConfig
+	Log    *slog.Logger
 }
 
 type Server struct {
-	cfg   Config
-	pool  *pgxpool.Pool // read-only transactions: every read
-	wpool *pgxpool.Pool // read-write: used only by the write path (write.go)
-	now   func() time.Time
+	cfg    Config
+	wallet *walletReader // nil without Config.Wallet
+	pool   *pgxpool.Pool // read-only transactions: every read
+	wpool  *pgxpool.Pool // read-write: used only by the write path (write.go)
+	now    func() time.Time
 	// requester finds who caused an approval (separation of duties); nil
 	// is requesterOf. Tests set it.
 	requester requesterFunc
@@ -101,7 +105,19 @@ func New(cfg Config, pool, wpool *pgxpool.Pool) (*Server, error) {
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
-	return &Server{cfg: cfg, pool: pool, wpool: wpool, now: time.Now}, nil
+	s := &Server{cfg: cfg, pool: pool, wpool: wpool, now: time.Now}
+	if cfg.Wallet != nil {
+		wc := *cfg.Wallet
+		if err := wc.check(); err != nil {
+			return nil, err
+		}
+		src, err := newRPCChain(wc)
+		if err != nil {
+			return nil, err
+		}
+		s.wallet = newWalletReader(wc, src, func() time.Time { return s.now() }, cfg.Log)
+	}
+	return s, nil
 }
 
 // Route is one API endpoint and the query parameters it takes; Routes is
@@ -137,6 +153,7 @@ func (s *Server) endpoints() []endpoint {
 		get("/console/v1/payments", s.handlePayments, "rail", "outcome", "agent", "from", "to", "limit", "cursor"),
 		get("/console/v1/policies", s.handlePolicies, "agent", "account"),
 		get("/console/v1/vault/status", s.handleVaultStatus),
+		get("/console/v1/wallet", s.handleWallet),
 		get("/console/v1/approvals", s.handleApprovals, "status", "cursor"),
 		get("/console/v1/approvals/{id}", s.handleApproval),
 		write(http.MethodPost, "/console/v1/agents/{id}/kill", s.handleKill),
