@@ -52,7 +52,7 @@ type Node struct {
 }
 
 // DialAnvil connects and checks, before returning anything usable:
-// web3_clientVersion names anvil, and eth_chainId is one of AnvilChainIDs.
+// web3_clientVersion names anvil, and eth_chainId is 31337 (AnvilChainID).
 func DialAnvil(ctx context.Context, url string) (*Node, error) {
 	rc, err := rpc.DialContext(ctx, url)
 	if err != nil {
@@ -74,7 +74,7 @@ func DialAnvil(ctx context.Context, url string) (*Node, error) {
 	}
 	if !id.ToInt().IsUint64() {
 		rc.Close()
-		return nil, fmt.Errorf("anvil: node has chain id %s, want %d or %d", id.ToInt(), AnvilChainID, BaseSepoliaChainID)
+		return nil, fmt.Errorf("anvil: node has chain id %s, want %d (start anvil with --chain-id %d)", id.ToInt(), AnvilChainID, AnvilChainID)
 	}
 	if err := CheckAnvilChainID(id.ToInt().Uint64()); err != nil {
 		rc.Close()

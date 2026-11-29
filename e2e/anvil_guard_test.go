@@ -46,8 +46,9 @@ func TestDialAnvilRefusesWhatIsNotAnvil(t *testing.T) {
 	}
 	// Only anvil's own id (31337): any other chain id, Base Sepolia's 84532
 	// included, is refused, so a node that calls itself anvil cannot pass for a
-	// real network and nothing signed on it is valid on Base Sepolia.
-	for _, id := range []string{"0x14a34", "0x1", "0x2105", "0x539", "0xaa36a7", "0x0", "0x7a6a"} {
+	// real network and nothing signed on it is valid on Base Sepolia. The last
+	// id does not fit in a uint64 and gets the same message.
+	for _, id := range []string{"0x14a34", "0x1", "0x2105", "0x539", "0xaa36a7", "0x0", "0x7a6a", "0x10000000000000000"} {
 		if _, err := x402.DialAnvil(context.Background(), fakeNode(t, "anvil/v1.9.0", id, &other)); err == nil || !strings.Contains(err.Error(), "--chain-id 31337") {
 			t.Fatalf("anvil at chain id %s was accepted: %v", id, err)
 		}

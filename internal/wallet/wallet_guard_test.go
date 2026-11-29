@@ -23,7 +23,7 @@ func TestLocalKeySignsOnlyOnSim(t *testing.T) {
 		t.Fatalf("sim chain refused: %v", err)
 	}
 	for _, id := range []uint64{
-		x402.BaseSepoliaChainID, // base-sepolia and anvil
+		x402.BaseSepoliaChainID, // base-sepolia (QuorumVault only)
 		0, 1, 10, 56, 137, 8453, 42161, 31337, 84531, 11155111, math.MaxUint64,
 		x402.LocalChainID + 1, x402.LocalChainID - 1,
 	} {
