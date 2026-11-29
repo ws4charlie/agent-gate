@@ -27,6 +27,9 @@ func TestRolePrefixTable(t *testing.T) {
 		{"realm_access fallback is prefixed too", map[string]any{"realm_access": map[string]any{"roles": []any{"admin", "console-operator"}}}, "console-", "operator", true},
 		{"no prefix: today's behaviour", roles("Operator", "console-admin"), "", "operator", true},
 		{"no prefix: unknown is viewer", roles("console-admin"), "", "viewer", false},
+		{"non-ASCII that folds to a role (U+0130)", roles("console-admİn", "console-operator"), "console-", "operator", true},
+		{"non-ASCII, no prefix", roles("admİn", "OPERATOR"), "", "operator", true},
+		{"Kelvin sign is not k", roles("console-\u212Aviewer"), "console-", "viewer", false},
 	} {
 		got, known := rolesFrom(c.claims, "roles", c.prefix)
 		if strings.Join(roleNames(got), ",") != c.want || known != c.known {
@@ -35,8 +38,22 @@ func TestRolePrefixTable(t *testing.T) {
 	}
 }
 
+// The prefix is trimmed (an env file's spaces or line break); blank is none.
+func TestRolePrefixIsTrimmed(t *testing.T) {
+	for in, want := range map[string]string{" console- ": "console-", "console-\n": "console-", "  ": ""} {
+		s, err := New(Config{Verifier: &Verifier{}, Tenants: testTenants, RolePrefix: in}, nil, nil)
+		if err != nil {
+			t.Errorf("%q: %v", in, err)
+			continue
+		}
+		if s.cfg.RolePrefix != want {
+			t.Errorf("%q: prefix %q, want %q", in, s.cfg.RolePrefix, want)
+		}
+	}
+}
+
 func TestRolePrefixMustBeMatchable(t *testing.T) {
-	for _, bad := range []string{"console ", "a,b", "x\ty"} {
+	for _, bad := range []string{"con sole-", "a,b", "x\ty"} {
 		if _, err := New(Config{Verifier: &Verifier{}, Tenants: testTenants, RolePrefix: bad}, nil, nil); err == nil {
 			t.Errorf("prefix %q accepted", bad)
 		}

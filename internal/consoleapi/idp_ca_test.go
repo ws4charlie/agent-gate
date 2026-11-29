@@ -166,3 +166,28 @@ func TestIssuerCAIsForTheIdPOnly(t *testing.T) {
 		t.Fatalf("the wallet's RPC read: %v, want a certificate error (it must not trust the IdP's CA)", err)
 	}
 }
+
+// Something replaced http.DefaultTransport with another RoundTripper: the
+// IdP client is still built (no panic) and still trusts the CA.
+func TestIssuerClientWithAReplacedDefaultTransport(t *testing.T) {
+	caFile, cert := privateCA(t)
+	saved := http.DefaultTransport
+	http.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) { return saved.RoundTrip(r) })
+	t.Cleanup(func() { http.DefaultTransport = saved })
+	client, err := IssuerClient(caFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
+	startTLS(cert)(srv)
+	t.Cleanup(srv.Close)
+	resp, err := client.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("the IdP client after a replaced default transport: %v", err)
+	}
+	resp.Body.Close()
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

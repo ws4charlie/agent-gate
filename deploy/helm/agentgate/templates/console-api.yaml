@@ -14,9 +14,9 @@
 {{- $ca := $c.issuerCA | default dict }}
 {{- if and $ca.secretName $ca.configMapName }}{{ fail "consoleApi.issuerCA: set secretName or configMapName, not both" }}{{ end }}
 {{- if or $ca.secretName $ca.configMapName }}
-{{- if not (regexMatch "^[A-Za-z0-9._-]+$" ($ca.key | default "")) }}{{ fail "consoleApi.issuerCA.key must be a plain file name (the key in the Secret or ConfigMap)" }}{{ end }}
+{{- if not (regexMatch "^[A-Za-z0-9_-][A-Za-z0-9._-]*$" ($ca.key | default "")) }}{{ fail "consoleApi.issuerCA.key must be a plain file name (the key in the Secret or ConfigMap)" }}{{ end }}
 {{- else if $ca.key }}{{ fail "consoleApi.issuerCA.key is set without secretName or configMapName" }}{{ end }}
-{{- if and $c.rolePrefix (regexMatch "[ ,\t]" $c.rolePrefix) }}{{ fail "consoleApi.rolePrefix may not contain spaces or commas" }}{{ end }}
+{{- if and $c.rolePrefix (regexMatch "[ ,\t\r\n]" $c.rolePrefix) }}{{ fail "consoleApi.rolePrefix may not contain spaces, commas or line breaks" }}{{ end }}
 {{- $vault := include "agentgate.vault" . }}
 apiVersion: v1
 kind: ConfigMap

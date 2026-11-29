@@ -131,9 +131,14 @@ helm template t "$chart" -f "$chart/ci/vault-values.yaml" --set 'consoleApi.orig
 must_fail vault "networkPolicy.egress.identityProvider is required" --set networkPolicy.egress.identityProvider=null
 must_fail vault "consoleApi.issuerCA.key must be a plain file name" --set consoleApi.issuerCA.secretName=kc-ca
 must_fail vault "consoleApi.issuerCA.key must be a plain file name" --set consoleApi.issuerCA.secretName=kc-ca,consoleApi.issuerCA.key=../ca.crt
+for k in . .. ..data .ca.crt; do # a Secret volume's own entries (..data) and hidden names
+  must_fail vault "consoleApi.issuerCA.key must be a plain file name" --set consoleApi.issuerCA.secretName=kc-ca,consoleApi.issuerCA.key=$k
+done
 must_fail vault "set secretName or configMapName, not both" --set consoleApi.issuerCA.secretName=a,consoleApi.issuerCA.configMapName=b,consoleApi.issuerCA.key=ca.crt
 must_fail vault "consoleApi.issuerCA.key is set without" --set consoleApi.issuerCA.key=ca.crt
 must_fail vault "consoleApi.rolePrefix may not contain" --set 'consoleApi.rolePrefix=a b'
+printf 'consoleApi:\n  rolePrefix: "console-\\n"\n' > "$tmp/nl.yaml"
+must_fail vault "consoleApi.rolePrefix may not contain" -f "$tmp/nl.yaml"
 must_fail vault "consoleApi.wallet.usdc (or paidtool.token) is required" --set consoleApi.wallet.enabled=true
 must_fail vault "consoleApi.wallet.usdc must be a 0x address" --set consoleApi.wallet.enabled=true,consoleApi.wallet.usdc=usdc
 must_fail vault "networkPolicy.egress.chainRpc is required" --set consoleApi.wallet.enabled=true,paidtool.token=0x00000000000000000000000000000000000000aa,networkPolicy.egress.chainRpc=null

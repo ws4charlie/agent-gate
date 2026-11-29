@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -114,8 +115,17 @@ func IssuerClient(caFile string) (*http.Client, error) {
 		return nil, fmt.Errorf("console-api: issuer CA %s: no certificate in the file", caFile)
 	}
 	// A transport of its own: http.DefaultTransport, which every other
-	// client uses, keeps the system roots only.
-	t := http.DefaultTransport.(*http.Transport).Clone()
+	// client uses, keeps the system roots only. If something replaced the
+	// default with another RoundTripper, start from Go's own settings.
+	var t *http.Transport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		t = dt.Clone()
+	} else {
+		t = &http.Transport{Proxy: http.ProxyFromEnvironment, ForceAttemptHTTP2: true,
+			DialContext:  (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+			MaxIdleConns: 100, IdleConnTimeout: 90 * time.Second,
+			TLSHandshakeTimeout: 10 * time.Second, ExpectContinueTimeout: time.Second}
+	}
 	t.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
 	return &http.Client{Timeout: 10 * time.Second, Transport: t}, nil
 }

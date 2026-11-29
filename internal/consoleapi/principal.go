@@ -98,7 +98,9 @@ func rolesFrom(claims map[string]any, claim, prefix string) (roles []Role, known
 			}
 			r = rest
 		}
-		have[Role(strings.ToLower(r))] = true
+		if lower, ok := asciiLower(r); ok {
+			have[Role(lower)] = true
+		}
 	}
 	var out []Role
 	for _, r := range knownRoles {
@@ -110,6 +112,22 @@ func rolesFrom(claims map[string]any, claim, prefix string) (roles []Role, known
 		return []Role{RoleViewer}, false
 	}
 	return out, true
+}
+
+// asciiLower lowercases an ASCII-only role name; any other byte refuses it.
+// strings.ToLower is Unicode-aware: it folds "admİn" (U+0130) to "admin", a
+// name no IdP admin typed.
+func asciiLower(s string) (string, bool) {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 0x80 {
+			return "", false
+		}
+		if 'A' <= c && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b), true
 }
 
 // checkRolePrefix refuses a prefix that could never match a claim entry

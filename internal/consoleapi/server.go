@@ -114,6 +114,7 @@ func New(cfg Config, pool, wpool *pgxpool.Pool) (*Server, error) {
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
+	cfg.RolePrefix = strings.TrimSpace(cfg.RolePrefix) // " console- " from an env file; "  " is no prefix
 	if err := checkRolePrefix(cfg.RolePrefix); err != nil {
 		return nil, err
 	}
