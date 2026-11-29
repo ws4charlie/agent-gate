@@ -27,7 +27,7 @@ Pages hold at most 200 rows and cover at most 92 days.
 
 ## Changing agents
 
-An Operator or Admin can kill and resume an agent, rename it, and replace its policy: the daily, monthly, per-task and per-minute limits, the largest single payment, the approval threshold, and the allowed models, tools, payees and assets. They can also replace an account's policy (`PUT /console/v1/policies/accounts/{id}`), which applies to every agent of the account; see [Policy](policy.md#limits-for-a-whole-account). A kill blocks the agent's next request on every rail. A request that already passed its policy check before the kill can still finish and be charged.
+An Operator or Admin can kill and resume an agent, rename it, and replace its policy: the daily, monthly, per-task and per-minute limits, the largest single payment, the approval threshold, and the allowed models, tools, payees and assets. They can also replace an account's policy (`PUT /console/v1/policies/accounts/{id}`), which applies to every agent of the account; see [Policy](policy.md#limits-for-a-whole-account). A kill blocks the agent's next request on every rail, and also stops a request already in flight that has not been charged yet: it is refused at its charge, before anything is signed or sent to the bank. A request charged before the kill is cut off within about a second if it is a model or tool call; a payment charged before the kill may still complete.
 
 Each agent has a version. A change must name the version it was based on (the `If-Match` header). If someone changed the agent in the meantime, the API refuses with the current state, so nobody overwrites a change they have not seen. A kill may skip this, so an emergency stop never fails.
 

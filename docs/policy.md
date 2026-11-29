@@ -54,7 +54,7 @@ The money stays held and the request waits for a decision. After a yes, the agen
 
 ## One command stops an agent
 
-New requests are refused and running calls are cut off within about a second. You pay for what already happened.
+New requests are refused, and so is a request already in flight that has not been charged yet: it stops at its charge, before anything is signed or sent. Running model and tool calls are cut off within about a second. You pay for what already happened, including a payment that was charged before the kill.
 
 ## Keys expire and rotate
 

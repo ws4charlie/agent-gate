@@ -926,3 +926,40 @@ func TestBankRetriesDoNotExtendAnInterruptedApproval(t *testing.T) {
 		t.Fatal("the bank was called")
 	}
 }
+
+// G3b on the bank rail: the agent is killed after its payment passed the
+// policy check and before it is charged (a test trigger does the kill when the
+// allow decision is logged). The payment is refused, the hold released, and
+// the bank is never called.
+func TestBankKillDuringAdmissionSendsNothing(t *testing.T) {
+	b := newBankEnv(t)
+	ctx := context.Background()
+	for _, q := range []string{
+		`CREATE FUNCTION test_kill_on_allow() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			IF NEW.decision = 'allow' THEN
+				UPDATE agents SET status = 'killed', status_at = now() WHERE id = NEW.agent_id AND status = 'active';
+			END IF;
+			RETURN NEW;
+		END $$`,
+		`CREATE TRIGGER test_kill_on_allow AFTER INSERT ON policy_decisions FOR EACH ROW EXECUTE FUNCTION test_kill_on_allow()`,
+	} {
+		if _, err := b.pool.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	code, m := b.pay(rcpt, "5", "kill-mid")
+	if code != http.StatusForbidden || !strings.Contains(fmt.Sprint(m), policy.RuleKilled) {
+		t.Fatalf("%d %v", code, m)
+	}
+	b.poll()
+	if b.fake.Calls != 0 {
+		t.Fatalf("the bank was called %d times", b.fake.Calls)
+	}
+	var charges, active int
+	_ = b.pool.QueryRow(ctx, `SELECT count(*) FROM budget_charges`).Scan(&charges)
+	_ = b.pool.QueryRow(ctx, `SELECT count(*) FROM holds WHERE status = 'active'`).Scan(&active)
+	if charges != 0 || active != 0 {
+		t.Fatalf("%d budget charges, %d active holds", charges, active)
+	}
+}
