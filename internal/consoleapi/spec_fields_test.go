@@ -29,7 +29,7 @@ func TestSpecSchemasMatchViews(t *testing.T) {
 	if err := yaml.Unmarshal(raw, &spec); err != nil {
 		t.Fatal(err)
 	}
-	for name, v := range map[string]any{"Payment": paymentView{}, "Approval": approvalView{}, "AccountPolicy": accountPolicyView{}} {
+	for name, v := range map[string]any{"Payment": paymentView{}, "Approval": approvalView{}, "AccountPolicy": accountPolicyView{}, "Wallet": walletView{}} {
 		sc, ok := spec.Components.Schemas[name]
 		if !ok {
 			t.Errorf("no schema %s", name)

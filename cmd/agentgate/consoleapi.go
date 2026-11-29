@@ -7,14 +7,17 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
+	ecommon "github.com/ethereum/go-ethereum/common"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/ws4charlie/agent-gate/internal/consoleapi"
 	"github.com/ws4charlie/agent-gate/internal/money"
 	"github.com/ws4charlie/agent-gate/internal/vaultsign"
+	"github.com/ws4charlie/agent-gate/internal/x402"
 )
 
 // Settings of `agentgate console-api`.
@@ -29,7 +32,94 @@ const (
 	EnvConsoleAPILowBalance  = "AG_CONSOLE_API_LOW_BALANCE_USD"
 	EnvConsoleAPIJWKSHosts   = "AG_CONSOLE_API_JWKS_HOSTS"
 	EnvConsoleAPIReadOnly    = "AG_CONSOLE_API_READ_ONLY"
+
+	// Gate's own wallet on chain (GET /console/v1/wallet). The address is
+	// AG_VAULT_WALLET_ADDRESS and the node AG_RPC_URL, as the gateway's.
+	EnvConsoleAPIWalletNetwork = "AG_CONSOLE_API_WALLET_NETWORK"     // anvil | base-sepolia; empty: off
+	EnvConsoleAPIWalletUSDC    = "AG_CONSOLE_API_WALLET_USDC"        // the token address; anvil only (base-sepolia: Circle's)
+	EnvConsoleAPIWalletTTL     = "AG_CONSOLE_API_WALLET_TTL"         // Go duration; default 30s
+	EnvConsoleAPIWalletMinUSD  = "AG_CONSOLE_API_WALLET_MIN_USD"     // alert below; default 1; 0: off
+	EnvConsoleAPIWalletMinGas  = "AG_CONSOLE_API_WALLET_MIN_GAS_ETH" // alert below; empty or 0: off
+	EnvConsoleAPIWalletTenants = "AG_CONSOLE_API_WALLET_TENANTS"     // tenant ids that see the wallet; empty: none
 )
+
+// walletTenants parses the comma-separated tenant ids that see Gate's
+// wallet: each trimmed, none empty, none twice. Empty: no tenant.
+func walletTenants(raw string) ([]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var out []string
+	for _, t := range strings.Split(raw, ",") {
+		t = strings.TrimSpace(t)
+		if t == "" {
+			return nil, fmt.Errorf("console-api: %s: an empty tenant id in %q", EnvConsoleAPIWalletTenants, raw)
+		}
+		if slices.Contains(out, t) {
+			return nil, fmt.Errorf("console-api: %s: tenant %s is listed twice", EnvConsoleAPIWalletTenants, t)
+		}
+		out = append(out, t)
+	}
+	return out, nil
+}
+
+// walletConfig reads Gate's wallet settings; nil when the network is empty.
+func walletConfig(network, usdc, ttl, minUSD, minGas string) (*consoleapi.WalletConfig, error) {
+	network = strings.TrimSpace(network)
+	if network == "" {
+		return nil, nil
+	}
+	var c consoleapi.WalletConfig
+	usdc = strings.TrimSpace(usdc)
+	switch network {
+	case x402.NetworkAnvil:
+		c.ChainID = x402.AnvilChainID
+		if !ecommon.IsHexAddress(usdc) {
+			return nil, fmt.Errorf("console-api: %s: anvil needs the USDC token address (e.g. QuorumVault's onboarding usdc_address)", EnvConsoleAPIWalletUSDC)
+		}
+	case "base-sepolia":
+		c.ChainID = x402.BaseSepoliaChainID
+		if usdc != "" && !strings.EqualFold(usdc, x402.USDCBaseSepolia) {
+			return nil, fmt.Errorf("console-api: %s: on base-sepolia the token is Circle's USDC %s; leave it empty", EnvConsoleAPIWalletUSDC, x402.USDCBaseSepolia)
+		}
+		usdc = x402.USDCBaseSepolia
+	default:
+		return nil, fmt.Errorf("console-api: %s=%q: want anvil or base-sepolia (or empty: off)", EnvConsoleAPIWalletNetwork, network)
+	}
+	c.USDC = ecommon.HexToAddress(usdc)
+	addr := strings.TrimSpace(os.Getenv(EnvVaultWalletAddress))
+	if !ecommon.IsHexAddress(addr) {
+		return nil, fmt.Errorf("console-api: wallet: %s must be Gate's 0x wallet address", EnvVaultWalletAddress)
+	}
+	c.Address = ecommon.HexToAddress(addr)
+	if c.RPCURL = strings.TrimSpace(os.Getenv("AG_RPC_URL")); c.RPCURL == "" {
+		return nil, errors.New("console-api: wallet: AG_RPC_URL is required")
+	}
+	if s := strings.TrimSpace(ttl); s != "" {
+		d, err := time.ParseDuration(s)
+		if err != nil || d < time.Second || d > time.Hour {
+			return nil, fmt.Errorf("console-api: %s=%q: want a duration from 1s to 1h", EnvConsoleAPIWalletTTL, s)
+		}
+		c.TTL = d
+	}
+	if s := strings.TrimSpace(minUSD); s == "" {
+		c.MinUSDC = money.Nanos(1e9) // $1
+	} else {
+		n, err := money.FromUSD(strings.TrimPrefix(s, "$"))
+		if err != nil || n < 0 {
+			return nil, fmt.Errorf("console-api: %s=%q: want a USD amount", EnvConsoleAPIWalletMinUSD, s)
+		}
+		c.MinUSDC = n
+	}
+	if s := strings.TrimSpace(minGas); s != "" {
+		w, err := consoleapi.ParseEther(s)
+		if err != nil {
+			return nil, fmt.Errorf("console-api: %s: %w", EnvConsoleAPIWalletMinGas, err)
+		}
+		c.MinGasWei = w
+	}
+	return &c, nil
+}
 
 // consoleAPICmd is `agentgate console-api`: the product console's read API.
 // It reads the gateway's database in read-only transactions and never runs
@@ -45,6 +135,12 @@ func consoleAPICmd(ctx context.Context, args []string, stdout io.Writer) error {
 	origins := c.fs.String("origins", os.Getenv(EnvConsoleAPIOrigins), "console origins allowed by CORS, comma-separated, exact (default $"+EnvConsoleAPIOrigins+")")
 	lowBalance := c.fs.String("low-balance-usd", os.Getenv(EnvConsoleAPILowBalance), "alert when an account's available balance is below this (default $"+EnvConsoleAPILowBalance+"; empty: off)")
 	jwksHosts := c.fs.String("jwks-hosts", os.Getenv(EnvConsoleAPIJWKSHosts), "hosts besides the issuer's that its jwks_uri may name, comma-separated (default $"+EnvConsoleAPIJWKSHosts+"; empty: the issuer's host only)")
+	walletNet := c.fs.String("wallet-network", os.Getenv(EnvConsoleAPIWalletNetwork), "chain of Gate's wallet for /wallet: anvil or base-sepolia (default $"+EnvConsoleAPIWalletNetwork+"; empty: off)")
+	walletUSDC := c.fs.String("wallet-usdc", os.Getenv(EnvConsoleAPIWalletUSDC), "anvil: the USDC token address (default $"+EnvConsoleAPIWalletUSDC+")")
+	walletTTL := c.fs.String("wallet-ttl", os.Getenv(EnvConsoleAPIWalletTTL), "how long a wallet read is cached (default $"+EnvConsoleAPIWalletTTL+", 30s)")
+	walletMinUSD := c.fs.String("wallet-min-usd", os.Getenv(EnvConsoleAPIWalletMinUSD), "low_balance alert when the wallet's USDC is below this (default $"+EnvConsoleAPIWalletMinUSD+", 1; 0: off)")
+	walletMinGas := c.fs.String("wallet-min-gas-eth", os.Getenv(EnvConsoleAPIWalletMinGas), "low_balance alert when the wallet's gas is below this many ETH (default $"+EnvConsoleAPIWalletMinGas+"; empty: off)")
+	walletTen := c.fs.String("wallet-tenants", os.Getenv(EnvConsoleAPIWalletTenants), "tenant ids that see Gate's wallet, comma-separated: the platform's own (default $"+EnvConsoleAPIWalletTenants+"; empty: none)")
 	readOnly := c.fs.Bool("read-only", envBool(EnvConsoleAPIReadOnly), "serve reads only: no write endpoints, no read-write database session (default $"+EnvConsoleAPIReadOnly+")")
 	logFormat := c.fs.String("log-format", envOr("AG_LOG_FORMAT", "text"), "log format on stderr: text or json")
 	if err := c.fs.Parse(args); err != nil {
@@ -71,6 +167,14 @@ func consoleAPICmd(ctx context.Context, args []string, stdout io.Writer) error {
 			return fmt.Errorf("console-api: --low-balance-usd: %w", err)
 		}
 	}
+	wallet, err := walletConfig(*walletNet, *walletUSDC, *walletTTL, *walletMinUSD, *walletMinGas)
+	if err != nil {
+		return err
+	}
+	wten, err := walletTenants(*walletTen)
+	if err != nil {
+		return err
+	}
 	dbURL := os.Getenv("DATABASE_URL")
 	if dbURL == "" {
 		return errors.New("console-api: DATABASE_URL is required")
@@ -90,7 +194,7 @@ func consoleAPICmd(ctx context.Context, args []string, stdout io.Writer) error {
 		defer wpool.Close()
 	}
 	srv, err := consoleapi.New(consoleapi.Config{Verifier: ver, RoleClaim: *roleClaim, TenantClaim: *tenantClaim,
-		Tenants: tenants, Origins: csv(*origins), LowBalance: low, Log: log,
+		Tenants: tenants, Origins: csv(*origins), LowBalance: low, Log: log, Wallet: wallet, WalletTenants: wten,
 		// Gate's own Vault settings, if this process has them: only whether
 		// the signer is configured and the client certificate's expiry.
 		VaultConfigured: os.Getenv(vaultsign.EnvURL) != "", VaultCertFile: os.Getenv(vaultsign.EnvCert)}, pool, wpool)
@@ -110,6 +214,9 @@ func consoleAPICmd(ctx context.Context, args []string, stdout io.Writer) error {
 	mode := "reads and writes"
 	if *readOnly {
 		mode = "read only"
+	}
+	if wallet != nil { // the address and chain only: never the RPC URL
+		mode += fmt.Sprintf(", wallet %s on eip155:%d", wallet.Address.Hex(), wallet.ChainID)
 	}
 	fmt.Fprintf(stdout, "agentgate console-api listening on %s (issuer %s, %d tenants, %s)\n", *listen, *issuer, len(tenants), mode)
 	if err := hs.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {

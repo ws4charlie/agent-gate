@@ -80,9 +80,9 @@ spec:
 {{- end }}
 {{- if .Values.consoleApi.enabled }}
 ---
-# Console API: its callers (the console's ingress or BFF), then DNS, Postgres
-# and the identity provider (discovery and JWKS). Nothing else: it calls no
-# Vault, chain or model endpoint.
+# Console API: its callers (the console's ingress or BFF), then DNS, Postgres,
+# the identity provider (discovery and JWKS) and, with consoleApi.wallet, the
+# chain RPC (read only). Nothing else: it calls no Vault or model endpoint.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -108,6 +108,11 @@ spec:
     {{- end }}
     {{- with $eg.identityProvider }}
     {{- toYaml . | nindent 4 }}
+    {{- end }}
+    {{- if include "agentgate.consoleWallet" . }}
+    {{- with $eg.chainRpc }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
     {{- end }}
 {{- end }}
 {{- end }}

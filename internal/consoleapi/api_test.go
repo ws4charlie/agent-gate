@@ -42,6 +42,7 @@ type rig struct {
 	pool *pgxpool.Pool // read-write, for seeding
 	s    *Server
 	log  *syncBuffer // everything the server logged (Info and up)
+	rpc  *rpcStub    // the chain node Gate's wallet is read from
 }
 
 // syncBuffer is a bytes.Buffer safe for the server's goroutines.
@@ -83,15 +84,17 @@ func newRig(t *testing.T) *rig {
 	idp := newIdP(t)
 	ver := newTestVerifier(t, idp)
 	logBuf := &syncBuffer{}
+	stub := newRPCStub(t, "/v2/sekret-provider-key")
+	wcfg := testWalletConfig(stub.url())
 	s, err := New(Config{Verifier: ver, Tenants: testTenants, Origins: []string{"https://console.example.com"},
 		LowBalance: money.Nanos(5e9), VaultConfigured: true, VaultCertFile: writeCert(t, 10*24*time.Hour),
-		Log: slog.New(slog.NewTextHandler(logBuf, nil))}, ro, rw)
+		Wallet: &wcfg, WalletTenants: []string{"acme"}, Log: slog.New(slog.NewTextHandler(logBuf, nil))}, ro, rw)
 	if err != nil {
 		t.Fatal(err)
 	}
 	srv := httptest.NewServer(s.Handler())
 	t.Cleanup(srv.Close)
-	return &rig{t: t, idp: idp, srv: srv, pool: pool, s: s, log: logBuf}
+	return &rig{t: t, idp: idp, srv: srv, pool: pool, s: s, log: logBuf, rpc: stub}
 }
 
 // writeCert writes a throw-away client certificate (no key kept) expiring in d.
@@ -231,6 +234,9 @@ func endpointCases(own, other string) []struct {
 		{"/console/v1/policies?account=" + a1[other], 404},
 		{"/console/v1/policies?agent=" + other + "-bot", 404},
 		{"/console/v1/vault/status", 200},
+		// Gate's wallet: acme is the platform tenant (WalletTenants); globex
+		// gets the unknown-route 404.
+		{"/console/v1/wallet", map[string]int{"acme": 200, "globex": 404}[own]},
 		{"/console/v1/approvals", 200},
 		{"/console/v1/approvals?status=waiting", 200},
 		{"/console/v1/approvals/" + own + "-appr-1", 200},
@@ -254,7 +260,8 @@ func TestNoCrossTenantRows(t *testing.T) {
 			if strings.Contains(strings.ToLower(body), other) || strings.Contains(strings.ToLower(body), "orphan") {
 				t.Errorf("%s %s: the response holds %s (or orphan) data:\n%s", own, c.path, other, body)
 			}
-			if c.want == 200 && !strings.Contains(strings.ToLower(body), own) && !strings.Contains(c.path, "agent="+other) {
+			// The wallet is Gate's, the same for every tenant: it holds no tenant's data.
+			if c.want == 200 && !strings.Contains(strings.ToLower(body), own) && !strings.Contains(c.path, "agent="+other) && c.path != "/console/v1/wallet" {
 				t.Errorf("%s %s: the response holds none of the tenant's own data:\n%s", own, c.path, body)
 			}
 		}

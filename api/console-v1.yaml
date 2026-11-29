@@ -345,6 +345,40 @@ paths:
               schema: {$ref: "#/components/schemas/VaultStatus"}
         "401": {$ref: "#/components/responses/Unauthorized"}
         "403": {$ref: "#/components/responses/Forbidden"}
+  /console/v1/wallet:
+    get:
+      operationId: getWallet
+      summary: Gate's own wallet on chain (QuorumVault MPC hot shard 1), its USDC and gas balances.
+      description: |
+        Read from the chain by Gate, not from Vault: one cached read per
+        console-api process (30 s by default), shared by concurrent requests.
+        The wallet is Gate's pooled wallet, the operator's float: only the
+        platform's tenants (AG_CONSOLE_API_WALLET_TENANTS) see it and its
+        alert. Any other tenant gets 404 not_found, the same answer as an
+        unknown route. When a read fails the last good value is served with
+        `stale: true` and `as_of` the time of that read. The overview's
+        low_balance alert with subject "Gate wallet" comes from the same read;
+        while no read has worked its detail is "balance unreadable". A balance
+        above the int64 nanodollar range (about 9.2 billion USDC) counts as a
+        failed read (a known limit).
+      responses:
+        "200":
+          description: The wallet.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Wallet"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404":
+          description: "not_found: the caller's tenant is not one of the platform's (the same body as an unknown route)."
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "503":
+          description: "For the platform's tenants. chain_unavailable: no read of the chain has succeeded yet. not_configured: this console API has no wallet settings."
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
 components:
   requestBodies:
     DecisionNote:
@@ -461,7 +495,7 @@ components:
       type: object
       required: [error, message]
       properties:
-        error: {type: string, description: "A code: unauthorized, invalid_token, unknown_tenant, forbidden, bad_request, not_found, internal_error."}
+        error: {type: string, description: "A code: unauthorized, invalid_token, unknown_tenant, forbidden, bad_request, not_found, internal_error, chain_unavailable, not_configured."}
         message: {type: string}
     USD:
       type: object
@@ -510,7 +544,7 @@ components:
       properties:
         kind: {type: string, enum: [low_balance, agent_killed, key_expiring, cert_expiring]}
         level: {type: string, enum: [warn, bad]}
-        subject: {type: string}
+        subject: {type: string, description: "An account's name, an agent's, \"Vault client certificate\", or \"Gate wallet\" (low_balance of Gate's own wallet, for the platform's tenants only; see getWallet)."}
         detail: {type: string}
         at: {type: [string, "null"], format: date-time}
     Overview:
@@ -724,6 +758,23 @@ components:
         key: {type: string}
         count: {type: integer}
         last: {type: string, format: date-time}
+    Wallet:
+      type: object
+      required: [address, network, asset, usdc, usdc_atomic, gas_wei, gas_eth, as_of, stale, low]
+      properties:
+        address: {type: string, description: The wallet's 0x address (checksummed).}
+        network: {type: string, description: "CAIP-2, e.g. eip155:84532."}
+        asset: {type: string, description: "The USDC token Gate pays with, CAIP-19: eip155:<chain id>/erc20:<0x contract, lowercase>."}
+        usdc: {$ref: "#/components/schemas/USD"}
+        usdc_atomic: {type: string, description: The USDC balance in atomic units (6 decimals), a decimal integer.}
+        gas_wei: {type: string, description: The native (gas) balance in wei, a decimal integer.}
+        gas_eth: {type: string, description: "The same in ETH, e.g. 0.002."}
+        as_of: {type: string, format: date-time, description: When the shown values were read from the chain.}
+        stale: {type: boolean, description: The last read failed; these are the values of the read at as_of.}
+        low:
+          type: array
+          description: Why the balances are below their alert minimums (the overview alert's detail); empty when they are not.
+          items: {type: string}
     VaultStatus:
       type: object
       required: [signer_configured, last_signed_at, window, outcomes, refusals, client_cert]

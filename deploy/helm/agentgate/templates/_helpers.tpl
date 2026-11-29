@@ -114,11 +114,40 @@ On sim the gateway signs with a throw-away key; there is no other signer. */}}
 {{- if and (eq .Values.paidtool.network "sim") (or .Values.paidtool.fund .Values.paidtool.fundAddress) -}}
 {{- fail "paidtool.fund/fundAddress on sim: the gateway's sim key is made at start and never known in advance, so no address can be funded and sim payments are not payable in Kubernetes; to pay, use network anvil or base-sepolia, where QuorumVault signs (vault.*, gateCred.*)" -}}
 {{- end -}}
+{{- if include "agentgate.consoleWallet" . -}}
+{{- if not (and .Values.payments.enabled (has .Values.payments.network $chains)) -}}
+{{- fail "consoleApi.wallet.enabled needs payments.enabled on anvil or base-sepolia: the wallet is the one Gate pays from" -}}
+{{- end -}}
+{{- if not .Values.vault.walletAddress -}}
+{{- fail "consoleApi.wallet.enabled needs vault.walletAddress" -}}
+{{- end -}}
+{{- $usdc := .Values.consoleApi.wallet.usdc -}}
+{{- if and $usdc (ne .Values.payments.network "anvil") -}}
+{{- fail "consoleApi.wallet.usdc is for payments.network=anvil only (base-sepolia uses Circle's USDC)" -}}
+{{- end -}}
+{{- if and $usdc (not (regexMatch "^0x[0-9a-fA-F]{40}$" $usdc)) -}}
+{{- fail "consoleApi.wallet.usdc must be a 0x address" -}}
+{{- end -}}
+{{- $seen := dict -}}
+{{- range .Values.consoleApi.wallet.tenants -}}
+{{- if not (hasKey $.Values.consoleApi.tenants .) -}}
+{{- fail (printf "consoleApi.wallet.tenants: %q is not a key of consoleApi.tenants" .) -}}
+{{- end -}}
+{{- if hasKey $seen . -}}
+{{- fail (printf "consoleApi.wallet.tenants: %q is listed twice" .) -}}
+{{- end -}}
+{{- $_ := set $seen . true -}}
+{{- end -}}
+{{- if and (eq .Values.payments.network "anvil") (not (or $usdc .Values.paidtool.token)) -}}
+{{- fail "consoleApi.wallet.usdc (or paidtool.token) is required with consoleApi.wallet.enabled on anvil: the USDC token address" -}}
+{{- end -}}
+{{- end -}}
 {{- if .Values.networkPolicy.enabled -}}
 {{- $eg := .Values.networkPolicy.egress -}}
 {{- $groups := list "postgres" -}}
 {{- if include "agentgate.vault" $ -}}{{- $groups = append $groups "vault" -}}{{- $groups = append $groups "tokenProvider" -}}{{- end -}}
 {{- if .Values.consoleApi.enabled -}}{{- $groups = append $groups "identityProvider" -}}{{- end -}}
+{{- if include "agentgate.consoleWallet" $ -}}{{- $groups = append $groups "chainRpc" -}}{{- end -}}
 {{- range $g := $groups -}}
 {{- $rules := index $eg $g -}}
 {{- if not $rules -}}
@@ -194,4 +223,9 @@ On sim the gateway signs with a throw-away key; there is no other signer. */}}
   ports:
     - {port: 53, protocol: UDP}
     - {port: 53, protocol: TCP}
+{{- end -}}
+
+{{/* "true" when the console API reads Gate's wallet from the chain. */}}
+{{- define "agentgate.consoleWallet" -}}
+{{- if and .Values.consoleApi.enabled .Values.consoleApi.wallet .Values.consoleApi.wallet.enabled -}}true{{- end -}}
 {{- end -}}

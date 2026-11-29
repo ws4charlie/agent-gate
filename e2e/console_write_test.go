@@ -64,7 +64,8 @@ func (is *testIssuer) token(t *testing.T, tenant, role string) string {
 }
 
 // startConsoleAPI runs `agentgate console-api` against the database.
-func startConsoleAPI(t *testing.T, dburl, issuer string, tenants map[string][]string) string {
+// extra is more NAME=VALUE settings.
+func startConsoleAPI(t *testing.T, dburl, issuer string, tenants map[string][]string, extra ...string) string {
 	t.Helper()
 	tf := filepath.Join(t.TempDir(), "tenants.json")
 	b, _ := json.Marshal(tenants)
@@ -75,6 +76,7 @@ func startConsoleAPI(t *testing.T, dburl, issuer string, tenants map[string][]st
 	cmd := exec.Command(binary(t), "console-api")
 	cmd.Env = append(os.Environ(), "DATABASE_URL="+dburl, "AG_CONSOLE_API_LISTEN="+listen, "AG_CONSOLE_API_ISSUER="+issuer,
 		"AG_CONSOLE_API_AUDIENCE=allowra-console-api", "AG_CONSOLE_API_TENANTS="+tf)
+	cmd.Env = append(cmd.Env, extra...)
 	var log bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &log, &log
 	if err := cmd.Start(); err != nil {

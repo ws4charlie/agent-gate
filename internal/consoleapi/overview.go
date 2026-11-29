@@ -22,7 +22,7 @@ type accountUse struct {
 }
 
 type alert struct {
-	Kind    string     `json:"kind"`  // low_balance | agent_killed | key_expiring | cert_expiring
+	Kind    string     `json:"kind"`  // low_balance (an account, or "Gate wallet") | agent_killed | key_expiring | cert_expiring
 	Level   string     `json:"level"` // warn | bad
 	Subject string     `json:"subject"`
 	Detail  string     `json:"detail"`
@@ -44,7 +44,7 @@ const expirySoon = 30 * 24 * time.Hour
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, p Principal) {
 	ctx, cancel := s.ctx(r)
 	defer cancel()
-	ov, err := s.overview(ctx, p.Accounts)
+	ov, err := s.overview(ctx, p)
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -52,7 +52,8 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, p Princi
 	writeJSON(w, http.StatusOK, ov)
 }
 
-func (s *Server) overview(ctx context.Context, accts []string) (*overviewView, error) {
+func (s *Server) overview(ctx context.Context, p Principal) (*overviewView, error) {
+	accts := p.Accounts
 	now := s.now().UTC()
 	day := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 	month := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
@@ -115,6 +116,11 @@ func (s *Server) overview(ctx context.Context, accts []string) (*overviewView, e
 					Detail: "available " + a.Available.USD + ", alert below " + s.cfg.LowBalance.String()})
 			}
 		}
+	}
+	// Gate's own wallet, from the same cached read GET /wallet serves; for
+	// the platform's tenants only.
+	if a := s.walletAlert(ctx, p); a != nil {
+		ov.Alerts = append(ov.Alerts, *a)
 	}
 	rows, err = s.pool.Query(ctx, `SELECT 'agent_killed', name, status_at FROM agents
 			WHERE account_id = ANY($1) AND status = 'killed'
