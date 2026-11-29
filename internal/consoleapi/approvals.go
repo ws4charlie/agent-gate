@@ -8,9 +8,11 @@ package consoleapi
 // runs after the commit, exactly as the CLI's `agentgate approve` does.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -234,7 +236,15 @@ func (s *Server) decideApproval(w http.ResponseWriter, r *http.Request, p Princi
 	var body struct {
 		Note *string `json:"note"`
 	}
-	if r.ContentLength != 0 || r.Header.Get("Content-Type") != "" {
+	// The body is optional: none at all, or only whitespace, is {} whatever
+	// the Content-Type says.
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
+	if err != nil {
+		s.refusedBody(w, p, action, id, bad("cannot read the body"))
+		return
+	}
+	if len(bytes.TrimSpace(raw)) > 0 {
+		r.Body = io.NopCloser(bytes.NewReader(raw))
 		if err := decodeBody(r, &body); err != nil {
 			s.refusedBody(w, p, action, id, err)
 			return
@@ -258,7 +268,7 @@ func (s *Server) decideApproval(w http.ResponseWriter, r *http.Request, p Princi
 	var view approvalView
 	var decided approval.Approval
 	var decErr error
-	err := s.inWriteTx(ctx, func(tx pgx.Tx) error {
+	err = s.inWriteTx(ctx, func(tx pgx.Tx) error {
 		// The tenant filter, and a lock so two decisions of one entry queue.
 		cur, err := approval.Scan(tx.QueryRow(ctx, `SELECT `+approval.Cols+` FROM approvals WHERE id = $1 AND account_id = ANY($2) FOR UPDATE`,
 			id, p.Accounts))
@@ -306,8 +316,20 @@ func (s *Server) decideApproval(w http.ResponseWriter, r *http.Request, p Princi
 		return nil
 	})
 	// The money side, after the commit (or after a refusal that found the entry past its time).
-	if err == nil || errors.Is(decErr, approval.ErrExpired) {
+	var ae0 *apiErr
+	switch {
+	case err == nil || errors.Is(decErr, approval.ErrExpired):
 		q.AfterDecision(context.WithoutCancel(ctx), decided, decErr)
+	case decErr == nil && decided.ID != "" && !errors.As(err, &ae0):
+		// The decision was made in the transaction and then something failed,
+		// the commit itself perhaps: it may have committed. Read the entry as
+		// stored; a denied or expired one gets its hold released (idempotent).
+		if a, serr := q.Settle(context.WithoutCancel(ctx), id); serr != nil {
+			s.cfg.Log.Error("console-api: approval state unknown after a failed write; the next sweep releases a denied hold",
+				"approval_id", id, "hold_id", decided.HoldID, "err", serr)
+		} else {
+			s.cfg.Log.Warn("console-api: approval write failed", "approval_id", id, "hold_id", a.HoldID, "stored_status", string(a.Status), "err", err)
+		}
 	}
 
 	var ae *apiErr

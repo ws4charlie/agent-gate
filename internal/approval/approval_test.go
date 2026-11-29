@@ -3,6 +3,9 @@ package approval_test
 import (
 	"context"
 	"fmt"
+	"io"
+	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -252,5 +255,98 @@ func TestListByStatus(t *testing.T) {
 	}
 	if l, _ := r.q.List(ctx, ""); len(l) != 2 {
 		t.Fatalf("%+v", l)
+	}
+}
+
+// flakyLedger fails the first n releases.
+type flakyLedger struct {
+	ledger.Ledger
+	fail atomic.Int32
+}
+
+func (f *flakyLedger) Release(ctx context.Context, holdID, idemKey, reason string) (ledger.Settlement, error) {
+	if f.fail.Add(-1) >= 0 {
+		return ledger.Settlement{}, fmt.Errorf("injected release failure")
+	}
+	return f.Ledger.Release(ctx, holdID, idemKey, reason)
+}
+
+// U4a-fix1: a release that fails is logged with the approval and hold ids,
+// and the next sweep frees the hold, for a deny and for an expiry.
+func TestFailedReleaseIsLoggedAndRetriedBySweep(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	var logs strings.Builder
+	fl := &flakyLedger{Ledger: r.led}
+	r.q.Ledger, r.q.Log = fl, slog.New(slog.NewTextHandler(&logs, nil))
+
+	denied := r.queue(time.Minute)
+	fl.fail.Store(1)
+	if _, err := r.q.Deny(ctx, denied.ID, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	if r.held() != 5 {
+		t.Fatalf("held %d after the failed release", r.held())
+	}
+	if l := logs.String(); !strings.Contains(l, "level=ERROR") || !strings.Contains(l, denied.ID) || !strings.Contains(l, denied.HoldID) {
+		t.Fatalf("no error line with the ids:\n%s", l)
+	}
+	expired := r.queue(time.Minute)
+	r.now = r.now.Add(2 * time.Minute)
+	fl.fail.Store(3) // every release of this sweep fails: the expiry's, and the retries of both entries
+	if n, err := r.q.Sweep(ctx); err != nil || n != 1 {
+		t.Fatalf("sweep %d %v", n, err)
+	}
+	if r.held() != 10 {
+		t.Fatalf("held %d: want both holds still held", r.held())
+	}
+	if !strings.Contains(logs.String(), expired.ID) {
+		t.Fatal("the failed expiry release was not logged")
+	}
+	if _, err := r.q.Sweep(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if r.held() != 0 {
+		t.Fatalf("held %d after the retry", r.held())
+	}
+	// An allowed entry keeps its hold through any number of sweeps.
+	allowed := r.queue(time.Hour)
+	if _, err := r.q.Allow(ctx, allowed.ID, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = r.q.Sweep(ctx)
+	if r.held() != 5 {
+		t.Fatalf("a sweep released an allowed entry's hold: held %d", r.held())
+	}
+}
+
+// Settle releases the hold of a denied or expired entry as stored, once.
+func TestSettleReleasesWhatIsStored(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	a := r.queue(time.Minute)
+	fl := &flakyLedger{Ledger: r.led}
+	r.q.Ledger, r.q.Log = fl, slog.New(slog.NewTextHandler(io.Discard, nil))
+	fl.fail.Store(1)
+	_, _ = r.q.Deny(ctx, a.ID, "alice")
+	if r.held() != 5 {
+		t.Fatal("setup: the release should have failed")
+	}
+	for i := 0; i < 2; i++ {
+		if got, err := r.q.Settle(ctx, a.ID); err != nil || got.Status != approval.Denied {
+			t.Fatalf("settle: %v %v", got.Status, err)
+		}
+	}
+	if r.held() != 0 {
+		t.Fatalf("held %d", r.held())
+	}
+	// An expired entry whose hold was never released (ExpireDue alone marks it).
+	e := r.queue(time.Minute)
+	r.now = r.now.Add(2 * time.Minute)
+	if due, err := r.q.ExpireDue(ctx); err != nil || len(due) != 1 {
+		t.Fatalf("expire: %v %v", due, err)
+	}
+	if got, err := r.q.Settle(ctx, e.ID); err != nil || got.Status != approval.Expired || r.held() != 0 {
+		t.Fatalf("settle expired: %v %v, held %d", got.Status, err, r.held())
 	}
 }

@@ -49,6 +49,9 @@ type Server struct {
 	// requester finds who caused an approval (separation of duties); nil
 	// is requesterOf. Tests set it.
 	requester requesterFunc
+	// afterCommit, when set (tests only), runs after a write's commit
+	// succeeds and its error is returned as the commit's.
+	afterCommit func() error
 
 	refusedMu   sync.Mutex
 	refused     int       // tokens refused since the last summary line

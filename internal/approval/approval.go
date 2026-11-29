@@ -26,7 +26,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -242,6 +244,16 @@ func (s *Store) ExpireDue(ctx context.Context) ([]Approval, error) {
 type Queue struct {
 	*Store
 	Ledger ledger.Ledger
+	// Log gets every failed release, with the approval and hold ids (nil:
+	// slog.Default()). A failed release is retried by the next Sweep.
+	Log *slog.Logger
+}
+
+func (q *Queue) log() *slog.Logger {
+	if q.Log != nil {
+		return q.Log
+	}
+	return slog.Default()
 }
 
 // ReleaseKey is the idempotency key every release of a hold uses, so the
@@ -283,6 +295,24 @@ func (q *Queue) AfterDecision(ctx context.Context, a Approval, err error) {
 	}
 }
 
+// Settle reads an entry as stored and, when it is denied or expired, releases
+// its hold. It is for a caller that cannot tell whether its decision
+// committed (the commit returned an error): release is idempotent, so calling
+// it for a hold already released does nothing.
+func (q *Queue) Settle(ctx context.Context, id string) (Approval, error) {
+	a, err := q.Get(ctx, id)
+	if err != nil {
+		return a, err
+	}
+	switch a.Status {
+	case Denied:
+		q.release(ctx, a, "approval denied")
+	case Expired:
+		q.release(ctx, a, "approval expired")
+	}
+	return a, nil
+}
+
 // inTx runs one decision in its own transaction on the store's pool, then
 // AfterDecision.
 func (q *Queue) inTx(ctx context.Context, f func(pgx.Tx) (Approval, error)) (Approval, error) {
@@ -302,16 +332,55 @@ func (q *Queue) inTx(ctx context.Context, f func(pgx.Tx) (Approval, error)) (App
 }
 
 // Sweep expires everything past its time and releases the holds.
+// It also retries the release of every denied or expired entry whose hold is
+// still active (a release that failed before, or a decision whose caller
+// never got to release).
 func (q *Queue) Sweep(ctx context.Context) (int, error) {
 	due, err := q.ExpireDue(ctx)
 	for _, a := range due {
 		q.release(ctx, a, "approval expired")
 	}
-	return len(due), err
+	left, lerr := q.decidedWithActiveHold(ctx)
+	for _, a := range left {
+		q.release(ctx, a, "approval "+string(a.Status))
+	}
+	return len(due), errors.Join(err, lerr)
 }
 
-// release returns the funds. A failure is not fatal: the hold's own expiry and
-// the reconciler (I6) close it later.
+// decidedWithActiveHold lists denied and expired entries whose hold is still
+// active: nothing will use those holds, so they must be released.
+func (q *Queue) decidedWithActiveHold(ctx context.Context) ([]Approval, error) {
+	rows, err := q.pool.Query(ctx, `SELECT `+prefixedCols("a")+` FROM approvals a JOIN holds h ON h.id = a.hold_id
+		WHERE a.status IN ('denied','expired') AND h.status = 'active' ORDER BY a.created_at LIMIT 500`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Approval
+	for rows.Next() {
+		a, err := scan(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// prefixedCols is cols qualified with a table alias.
+func prefixedCols(alias string) string {
+	parts := strings.Split(cols, ",")
+	for i, p := range parts {
+		parts[i] = alias + "." + strings.TrimSpace(p)
+	}
+	return strings.Join(parts, ", ")
+}
+
+// release returns the funds. A failure is logged and is not fatal: the next
+// Sweep retries it, and the hold's own expiry and the reconciler (I6) close
+// it in any case.
 func (q *Queue) release(ctx context.Context, a Approval, reason string) {
-	_, _ = q.Ledger.Release(context.WithoutCancel(ctx), a.HoldID, ReleaseKey(a.HoldID), reason)
+	if _, err := q.Ledger.Release(context.WithoutCancel(ctx), a.HoldID, ReleaseKey(a.HoldID), reason); err != nil {
+		q.log().Error("approval: release failed; the next sweep retries it", "approval_id", a.ID, "hold_id", a.HoldID, "reason", reason, "err", err)
+	}
 }

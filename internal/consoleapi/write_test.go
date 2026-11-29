@@ -400,7 +400,7 @@ func TestWritesAreAudited(t *testing.T) {
 // check for a server started without writes.
 var allowedWpoolLines = map[string]map[string]bool{
 	"write.go": {"tx, err := s.wpool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadWrite})": true,
-		"return &approval.Queue{Store: approval.NewStore(s.wpool), Ledger: ledger.New(s.wpool)}": true},
+		"return &approval.Queue{Store: approval.NewStore(s.wpool), Ledger: ledger.New(s.wpool), Log: s.cfg.Log}": true},
 	"server.go": {"if s.wpool == nil {": true},
 }
 

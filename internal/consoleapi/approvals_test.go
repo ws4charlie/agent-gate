@@ -2,9 +2,13 @@ package consoleapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -273,4 +277,162 @@ func TestBankToolName(t *testing.T) {
 	if bankTool != server.BankTool {
 		t.Fatalf("bankTool %q, server.BankTool %q", bankTool, server.BankTool)
 	}
+}
+
+// U4a-fix1: a deny whose commit went through but reported an error still
+// releases the hold: the handler reads the entry as stored and settles it.
+func TestDenyReleasesTheHoldAfterACommitError(t *testing.T) {
+	r := newRig(t)
+	id := r.waiting("commit-err", "acme-bot", "acme-a1", 10_000_000)
+	r.s.afterCommit = func() error { return errors.New("injected: the commit's answer was lost") }
+	res := r.do(http.MethodPost, "/console/v1/approvals/"+id+"/deny", r.idp.token("acme", "approver"), "", "")
+	r.s.afterCommit = nil
+	if res.code != 500 {
+		t.Fatalf("want the error answered: %d %s", res.code, res.body)
+	}
+	if r.apprStatus(id) != "denied" || r.holdStatus(id) != "released" {
+		t.Fatalf("after a lost commit answer: %s, hold %s", r.apprStatus(id), r.holdStatus(id))
+	}
+	// An allow in the same situation keeps the hold for the replay.
+	id2 := r.waiting("commit-err-allow", "acme-bot", "acme-a1", 10_000_000)
+	r.s.afterCommit = func() error { return errors.New("injected") }
+	r.do(http.MethodPost, "/console/v1/approvals/"+id2+"/allow", r.idp.token("acme", "approver"), "", "")
+	r.s.afterCommit = nil
+	if r.apprStatus(id2) != "approved" || r.holdStatus(id2) != "active" {
+		t.Fatalf("allow: %s, hold %s", r.apprStatus(id2), r.holdStatus(id2))
+	}
+}
+
+// An empty body is {}, whatever the Content-Type says.
+func TestDecisionWithAnEmptyBody(t *testing.T) {
+	r := newRig(t)
+	id := r.waiting("empty", "acme-bot", "acme-a1", 1)
+	req, _ := http.NewRequest(http.MethodPost, r.srv.URL+"/console/v1/approvals/"+id+"/allow", strings.NewReader("  \n"))
+	req.Header.Set("Authorization", "Bearer "+r.idp.token("acme", "approver"))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("empty JSON body: %d", resp.StatusCode)
+	}
+	id2 := r.waiting("bad-body", "acme-bot", "acme-a1", 1)
+	if res := r.do(http.MethodPost, "/console/v1/approvals/"+id2+"/allow", r.idp.token("acme", "approver"), "", `{"note":1}`); res.code != 400 {
+		t.Fatalf("a bad body: %d", res.code)
+	}
+}
+
+// race runs a and b at the same time, n rounds, each on a fresh waiting
+// entry, and checks the outcome with check.
+func (r *rig) race(n int, a, b func(id string) bool, check func(id string, aWon, bWon bool)) {
+	r.t.Helper()
+	for i := 0; i < n; i++ {
+		id := r.waiting(fmt.Sprintf("race-%d-%d", time.Now().UnixNano(), i), "acme-bot", "acme-a1", 1_000_000)
+		var aWon, bWon bool
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		wg.Add(2)
+		go func() { defer wg.Done(); <-start; aWon = a(id) }()
+		go func() { defer wg.Done(); <-start; bWon = b(id) }()
+		close(start)
+		wg.Wait()
+		check(id, aWon, bWon)
+	}
+}
+
+func (r *rig) auditFor(id string) int { return r.auditRows(id) }
+
+// U4a-fix1 race tests: exactly one decision wins, each console win has one
+// audit row, and the hold matches the final state.
+func TestApprovalRaces(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	tok := r.idp.token("acme", "approver")
+	console := func(act string) func(string) bool {
+		return func(id string) bool {
+			res := r.do(http.MethodPost, "/console/v1/approvals/"+id+"/"+act, tok, "", "")
+			if res.code != 200 && res.code != 409 {
+				t.Errorf("console %s: %d %s", act, res.code, res.body)
+			}
+			return res.code == 200
+		}
+	}
+	// Load the IdP keys first: two concurrent first requests on a cold key
+	// cache can see a 401 (a verifier issue reported in U4a-r2, not this test's subject).
+	if res := r.do(http.MethodGet, "/console/v1/approvals", tok, "", ""); res.code != 200 {
+		t.Fatalf("warm-up: %d", res.code)
+	}
+	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cli := &approval.Queue{Store: approval.NewStore(r.pool), Ledger: ledger.New(r.pool), Log: quiet}
+	holdFor := map[string]string{"approved": "active", "denied": "released", "expired": "released"}
+
+	t.Run("console allow vs console deny", func(t *testing.T) {
+		r.race(15, console("allow"), console("deny"), func(id string, a, d bool) {
+			st := r.apprStatus(id)
+			if a == d || (a && st != "approved") || (d && st != "denied") || r.auditFor(id) != 1 || r.holdStatus(id) != holdFor[st] {
+				t.Fatalf("allow %v deny %v: %s, %d audit rows, hold %s", a, d, st, r.auditFor(id), r.holdStatus(id))
+			}
+		})
+	})
+	t.Run("console allow vs CLI allow", func(t *testing.T) {
+		r.race(15, console("allow"), func(id string) bool {
+			_, err := cli.Allow(ctx, id, "alice")
+			if err != nil && !errors.Is(err, approval.ErrNotPending) {
+				t.Errorf("cli: %v", err)
+			}
+			return err == nil
+		}, func(id string, c, l bool) {
+			var by string
+			_ = r.pool.QueryRow(ctx, `SELECT decided_by FROM approvals WHERE id=$1`, id).Scan(&by)
+			wantAudit, wantBy := 0, "alice"
+			if c {
+				wantAudit, wantBy = 1, "console:user-acme"
+			}
+			if c == l || r.apprStatus(id) != "approved" || by != wantBy || r.auditFor(id) != wantAudit || r.holdStatus(id) != "active" {
+				t.Fatalf("console %v cli %v: %s by %q, %d audit rows, hold %s", c, l, r.apprStatus(id), by, r.auditFor(id), r.holdStatus(id))
+			}
+		})
+	})
+	t.Run("console allow vs expiry", func(t *testing.T) {
+		// The sweeper's clock is past the entry's expiry; the console's is not.
+		// Whichever moves the pending entry first wins: allow -> approved, or
+		// the expiry -> expired with its hold released. (A sweep that runs
+		// after an allow may still expire the approved entry: the approval
+		// then lapsed unused, which is the queue's rule, and its hold goes too.)
+		// (The seed's hand-made holds are not counted in their accounts, so
+		// releasing them fails and is logged; the logger is quiet here.)
+		sweeper := &approval.Queue{Store: approval.NewStore(r.pool), Ledger: ledger.New(r.pool), Log: quiet}
+		sweeper.SetClock(func() time.Time { return time.Now().Add(2 * time.Hour) })
+		r.race(15, console("allow"), func(id string) bool {
+			due, err := sweeper.ExpireDue(ctx)
+			if err != nil {
+				t.Error(err)
+			}
+			for _, a := range due {
+				if a.ID == id {
+					_, _ = sweeper.Sweep(ctx) // releases it (and retries any other)
+					return a.DecidedBy == ""
+				}
+			}
+			return false
+		}, func(id string, a, e bool) {
+			st := r.apprStatus(id)
+			var by string
+			_ = r.pool.QueryRow(ctx, `SELECT decided_by FROM approvals WHERE id=$1`, id).Scan(&by)
+			if a == e || (a && by != "console:user-acme") || (e && (by != "" || st != "expired")) {
+				t.Fatalf("allow %v expiry %v: %s by %q", a, e, st, by)
+			}
+			if wantAudit := map[bool]int{true: 1, false: 0}[a]; r.auditFor(id) != wantAudit {
+				t.Fatalf("allow %v: %d audit rows", a, r.auditFor(id))
+			}
+			if st == "expired" {
+				_, _ = sweeper.Sweep(ctx)
+			}
+			if r.holdStatus(id) != holdFor[st] {
+				t.Fatalf("%s with hold %s", st, r.holdStatus(id))
+			}
+		})
+	})
 }

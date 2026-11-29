@@ -144,7 +144,7 @@ func (s *Server) initDefaults() {
 		s.AIRegistry = registry.NewStore(s.Pool)
 	}
 	if s.Approvals == nil {
-		s.Approvals = &approval.Queue{Store: approval.NewStore(s.Pool), Ledger: s.Ledger}
+		s.Approvals = &approval.Queue{Store: approval.NewStore(s.Pool), Ledger: s.Ledger, Log: s.Log}
 	}
 	if s.Registry == nil {
 		s.Registry = &agents.Registry{}

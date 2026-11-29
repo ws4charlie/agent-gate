@@ -349,7 +349,7 @@ components:
   requestBodies:
     DecisionNote:
       required: false
-      description: An optional note, kept in the decision's console_audit row.
+      description: An optional note, kept in the decision's console_audit row. No body, or an empty one, is the same as {}.
       content:
         application/json:
           schema:
@@ -663,6 +663,10 @@ components:
         assets: {$ref: "#/components/schemas/Assets"}
     Approval:
       type: object
+      description: >-
+        One request waiting for, or decided by, a person. subject, payee and reason come from the agent's request and the paid
+        tool's answer, so they are agent-influenced text: render them as plain text only, never as HTML or Markdown, and never
+        follow a link in them.
       required: [id, created_at, expires_at, agent_id, agent_name, account_id, rail, subject, amount, payee, network, asset, reason,
         threshold, status, decided_by, decided_at, used_at]
       properties:
@@ -673,12 +677,12 @@ components:
         agent_name: {type: string}
         account_id: {type: string}
         rail: {type: string, enum: [x402, bank, model, tool]}
-        subject: {type: string, description: The tool or model the request names.}
+        subject: {type: string, description: The tool or model the request names. Agent-influenced; render as text only.}
         amount: {$ref: "#/components/schemas/USD"}
-        payee: {type: string}
+        payee: {type: string, description: Agent-influenced; render as text only.}
         network: {type: string, description: "CAIP-2 chain of a payment; empty when not recorded."}
         asset: {type: string, description: "CAIP-19 asset of a payment; empty on the bank rail or when not recorded."}
-        reason: {type: string, description: Why it needs a person, as the policy engine said it.}
+        reason: {type: string, description: Why it needs a person, as the policy engine said it. It may quote request fields; render as text only.}
         threshold: {oneOf: [{$ref: "#/components/schemas/USD"}, {type: "null"}], description: The approval threshold that was hit (the stricter of the agent's and its account's); null when not recorded.}
         status: {type: string, enum: [waiting, allowed, used, denied, expired], description: "allowed: the replay has not run yet. used: it ran."}
         decided_by: {type: string, description: "console:<sub> for a console decision; the CLI's --by value for a CLI one."}
