@@ -16,7 +16,7 @@ func TestPaymentRowsCarryTheirNetwork(t *testing.T) {
 	ctx := context.Background()
 	const usdc = "0x036CbD53842c5426634e7929541eC2318f3dCF7e"
 	ref := func(chain string) string {
-		s := `{"from":"0x0000000000000000000000000000000000000001","nonce":"0x00","value":"10000","validBefore":1,"token":"` + usdc + `"`
+		s := `{"from":"0x0000000000000000000000000000000000000001","nonce":"0x0000000000000000000000000000000000000000000000000000000000000001","value":"10000","validBefore":1,"token":"` + usdc + `"`
 		if chain != "" {
 			s += `,"chain":"` + chain + `"`
 		}
@@ -27,9 +27,14 @@ func TestPaymentRowsCarryTheirNetwork(t *testing.T) {
 		{"net-hold-anvil", "net-req-anvil", "eip155:31337"},
 		{"net-hold-sepolia", "net-req-sepolia", "eip155:84532"},
 		{"net-hold-old", "net-req-old", ""},
+		{"net-hold-broken", "net-req-broken", "<broken>"},
 	} {
+		upstream := ref(c.chain)
+		if c.chain == "<broken>" {
+			upstream = `{"from": "0x01", "chain": "eip155:1` // starts like JSON, is not
+		}
 		if _, err := r.pool.Exec(ctx, `INSERT INTO holds (id, account_id, idem_key, kind, amount_nanos, expires_at, provider, upstream_id, status)
-			VALUES ($1, 'acme-a1', $1, 'payment', 1, $2, 'x402', $3, 'settled')`, c.hold, now.Add(time.Hour), ref(c.chain)); err != nil {
+			VALUES ($1, 'acme-a1', $1, 'payment', 1, $2, 'x402', $3, 'settled')`, c.hold, now.Add(time.Hour), upstream); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := r.pool.Exec(ctx, `INSERT INTO audit_events (request_id, account_id, agent_id, kind, provider, model, status, cost_nanos,
@@ -38,9 +43,13 @@ func TestPaymentRowsCarryTheirNetwork(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	res := r.do("GET", "/console/v1/payments?limit=200", r.idp.token("acme", "viewer"), "", "")
+	if res.code != 200 {
+		t.Fatalf("the list failed: %d %s", res.code, res.body)
+	}
 	page := decode[struct {
 		Payments []paymentView `json:"payments"`
-	}](t, r.do("GET", "/console/v1/payments?limit=200", r.idp.token("acme", "viewer"), "", "").body)
+	}](t, res.body)
 	got := map[string]*string{}
 	bankSeen := false
 	for _, p := range page.Payments {
@@ -70,7 +79,8 @@ func TestPaymentRowsCarryTheirNetwork(t *testing.T) {
 		ids[req] = id
 	}
 	rows.Close()
-	for req, want := range map[string]string{"net-req-anvil": "eip155:31337", "net-req-sepolia": "eip155:84532", "net-req-old": "<null>"} {
+	for req, want := range map[string]string{"net-req-anvil": "eip155:31337", "net-req-sepolia": "eip155:84532", "net-req-old": "<null>",
+		"net-req-broken": "<null>"} {
 		if g := str(got[ids[req]]); g != want {
 			t.Errorf("%s: network %s, want %s", req, g, want)
 		}

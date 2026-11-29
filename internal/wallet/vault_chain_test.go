@@ -95,3 +95,29 @@ func TestVaultSignerRefusesOtherChain(t *testing.T) {
 		}
 	}
 }
+
+// G3a: the ref a Pending records on its hold names the chain it is signed
+// for, built by the real signer: Base Sepolia and the 31337 stand-in give two
+// different chains for one token address (Circle's USDC).
+func TestPendingRefNamesTheChain(t *testing.T) {
+	ctx := context.Background()
+	const usdc = "0x036CbD53842c5426634e7929541eC2318f3dCF7e"
+	for _, id := range []uint64{x402.BaseSepoliaChainID, x402.AnvilChainID} {
+		cfg, _ := vaultCfg(t)
+		cfg.ChainID = id
+		v, err := wallet.NewVaultSigner(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := requirements(60)
+		req.Network, req.Asset = v.Network(), usdc
+		p, err := v.Prepare(ctx, allowedOn(t, "h", v.Network()), "h", x402.Resource{}, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ref, err := x402.DecodeAuthRef(p.Ref())
+		if err != nil || ref.Chain != "eip155:"+strconv.FormatUint(id, 10) || !strings.EqualFold(ref.Token.Hex(), usdc) {
+			t.Fatalf("chain %d: ref %+v %v", id, ref, err)
+		}
+	}
+}
