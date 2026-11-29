@@ -8,7 +8,7 @@ The console API is what the product console (allowra-console) reads from. It run
 
 Every request carries an access token from your company's identity provider (OIDC). The API checks the token's signature against the provider's published keys, and checks its issuer, audience and expiry. Unsigned tokens, tokens signed with a shared secret, and keys the provider has withdrawn are refused. When the provider rotates its keys, the API picks up the new ones by itself.
 
-A claim in the token gives the user's roles: Admin, Operator, Approver or Viewer. Keycloak's `realm_access.roles` works as well, and a user with none of these roles is a Viewer. Every role may read. Only an Operator or an Admin may change an agent or a policy, and only an Approver may decide an approval.
+A claim in the token gives the user's roles: Admin, Operator, Approver or Viewer. Keycloak's `realm_access.roles` works as well, and a user with none of these roles is a Viewer. When the identity provider's realm is shared with another product, set a role prefix (`AG_CONSOLE_API_ROLE_PREFIX`, e.g. `console-`): then only `console-admin`, `console-operator` and so on count, and a bare `admin` (the other product's) grants nothing. Keycloak's `realm_access.roles` is read only when the configured claim (`roles` by default) is empty, so with a prefix, put the console roles in that claim. The mapping in force is logged once at start, and a token with no known role is logged at debug level with its subject. Every role may read. Only an Operator or an Admin may change an agent or a policy, and only an Approver may decide an approval.
 
 ## Each customer sees only its own data
 
@@ -56,4 +56,4 @@ Only the platform's own tenants see the wallet and its alert, listed in `AG_CONS
 
 ## Running it
 
-Set the issuer, the audience, the tenants file and the console's origin; `.env.example` lists every setting. In Kubernetes, set `consoleApi.enabled` in the Helm chart. That adds a Deployment with its own Service and NetworkPolicy, which may reach only DNS, Postgres and the identity provider, and the chain RPC when `consoleApi.wallet.enabled` is set.
+Set the issuer, the audience, the tenants file and the console's origin; `.env.example` lists every setting. If the identity provider's certificate is signed by a private CA, give that CA as a PEM file in `AG_CONSOLE_API_ISSUER_CA` (Helm: `consoleApi.issuerCA`, from a Secret or ConfigMap key). It is trusted for the identity provider only, on top of the usual roots; nothing else in the process uses it. In Kubernetes, set `consoleApi.enabled` in the Helm chart. That adds a Deployment with its own Service and NetworkPolicy, which may reach only DNS, Postgres and the identity provider, and the chain RPC when `consoleApi.wallet.enabled` is set.

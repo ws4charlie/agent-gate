@@ -64,7 +64,12 @@ func (r *rig) apprStatus(id string) string {
 // Roles: anyone signed in lists; only Approver decides. Admin, Operator and
 // Viewer cannot, Admin included (roles do not imply each other here).
 func TestApprovalRoles(t *testing.T) {
-	r := newRig(t)
+	for _, prefix := range []string{"", "console-"} {
+		t.Run("prefix="+prefix, func(t *testing.T) { approvalRoles(t, newRigPrefix(t, prefix)) })
+	}
+}
+
+func approvalRoles(t *testing.T, r *rig) {
 	id := r.waiting("roles", "acme-bot", "acme-a1", 10_000_000)
 	for _, role := range [][]string{{"viewer"}, {"operator"}, {"admin"}, {"admin", "operator"}} {
 		for _, act := range []string{"allow", "deny"} {

@@ -8,7 +8,7 @@ Console API 是产品控制台（allowra-console）读取数据的接口。它�
 
 每个请求都带着公司身份提供方（OIDC）签发的访问令牌。API 用提供方公布的公钥验证签名，并检查签发方、受众和有效期。未签名的令牌、用共享密钥签名的令牌、以及提供方已撤下的密钥签的令牌，都会被拒绝。提供方轮换密钥后，API 会自己取到新密钥。
 
-令牌里的一个声明给出用户的角色：Admin、Operator、Approver 或 Viewer。Keycloak 的 `realm_access.roles` 也可以用；没有这些角色的用户算 Viewer。所有角色都能读；只有 Operator 或 Admin 能修改 agent 和策略，只有 Approver 能审批。
+令牌里的一个声明给出用户的角色：Admin、Operator、Approver 或 Viewer。Keycloak 的 `realm_access.roles` 也可以用；没有这些角色的用户算 Viewer。所有角色都能读；只有 Operator 或 Admin 能修改 agent 和策略，只有 Approver 能审批。身份提供方的 realm 和别的产品共用时，设置角色前缀（`AG_CONSOLE_API_ROLE_PREFIX`，例如 `console-`）：这时只有 `console-admin`、`console-operator` 等才算数，单独的 `admin`（别的产品的角色）什么权限也不给。只有在配置的声明（默认 `roles`）为空时才会读 Keycloak 的 `realm_access.roles`，所以设置前缀时，请把控制台角色放在那个声明里。启动时记录一次生效的映射；令牌里没有已知角色时，在 debug 级别记录它的 subject。
 
 ## 每个客户只看到自己的数据
 
@@ -56,4 +56,4 @@ Operator 或 Admin 可以停用和恢复 agent、改名，以及替换它的策�
 
 ## 运行
 
-设置签发方、受众、租户文件和控制台的来源地址；`.env.example` 列出了全部设置。在 Kubernetes 里，在 Helm chart 中打开 `consoleApi.enabled`。这会加一个 Deployment，带自己的 Service 和 NetworkPolicy，只允许访问 DNS、Postgres 和身份提供方；打开 `consoleApi.wallet.enabled` 时还能访问链的 RPC。
+设置签发方、受众、租户文件和控制台的来源地址；`.env.example` 列出了全部设置。如果身份提供方的证书由私有 CA 签发，把这个 CA 的 PEM 文件写在 `AG_CONSOLE_API_ISSUER_CA` 里（Helm：`consoleApi.issuerCA`，来自 Secret 或 ConfigMap 的一个 key）。它只用于连接身份提供方，叠加在系统根证书之上；进程里的其他连接都不用它。在 Kubernetes 里，在 Helm chart 中打开 `consoleApi.enabled`。这会加一个 Deployment，带自己的 Service 和 NetworkPolicy，只允许访问 DNS、Postgres 和身份提供方；打开 `consoleApi.wallet.enabled` 时还能访问链的 RPC。

@@ -32,6 +32,8 @@ const (
 	EnvConsoleAPILowBalance  = "AG_CONSOLE_API_LOW_BALANCE_USD"
 	EnvConsoleAPIJWKSHosts   = "AG_CONSOLE_API_JWKS_HOSTS"
 	EnvConsoleAPIReadOnly    = "AG_CONSOLE_API_READ_ONLY"
+	EnvConsoleAPIIssuerCA    = "AG_CONSOLE_API_ISSUER_CA"   // PEM bundle trusted for the IdP only, besides the system roots
+	EnvConsoleAPIRolePrefix  = "AG_CONSOLE_API_ROLE_PREFIX" // e.g. console-: only console-<role> entries count
 
 	// Gate's own wallet on chain (GET /console/v1/wallet). The address is
 	// AG_VAULT_WALLET_ADDRESS and the node AG_RPC_URL, as the gateway's.
@@ -134,6 +136,8 @@ func consoleAPICmd(ctx context.Context, args []string, stdout io.Writer) error {
 	tenantsPath := c.fs.String("tenants", os.Getenv(EnvConsoleAPITenants), "JSON file mapping tenant ids to Gate account ids (required; default $"+EnvConsoleAPITenants+")")
 	origins := c.fs.String("origins", os.Getenv(EnvConsoleAPIOrigins), "console origins allowed by CORS, comma-separated, exact (default $"+EnvConsoleAPIOrigins+")")
 	lowBalance := c.fs.String("low-balance-usd", os.Getenv(EnvConsoleAPILowBalance), "alert when an account's available balance is below this (default $"+EnvConsoleAPILowBalance+"; empty: off)")
+	issuerCA := c.fs.String("issuer-ca", os.Getenv(EnvConsoleAPIIssuerCA), "PEM file of CA certificates the IdP's TLS is checked against, besides the system roots (default $"+EnvConsoleAPIIssuerCA+"; empty: system roots only)")
+	rolePrefix := c.fs.String("role-prefix", os.Getenv(EnvConsoleAPIRolePrefix), "only role entries with this exact prefix count, e.g. console- (default $"+EnvConsoleAPIRolePrefix+"; empty: bare role names)")
 	jwksHosts := c.fs.String("jwks-hosts", os.Getenv(EnvConsoleAPIJWKSHosts), "hosts besides the issuer's that its jwks_uri may name, comma-separated (default $"+EnvConsoleAPIJWKSHosts+"; empty: the issuer's host only)")
 	walletNet := c.fs.String("wallet-network", os.Getenv(EnvConsoleAPIWalletNetwork), "chain of Gate's wallet for /wallet: anvil or base-sepolia (default $"+EnvConsoleAPIWalletNetwork+"; empty: off)")
 	walletUSDC := c.fs.String("wallet-usdc", os.Getenv(EnvConsoleAPIWalletUSDC), "anvil: the USDC token address (default $"+EnvConsoleAPIWalletUSDC+")")
@@ -157,7 +161,11 @@ func consoleAPICmd(ctx context.Context, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	ver, err := consoleapi.NewVerifier(strings.TrimSpace(*issuer), strings.TrimSpace(*audience), nil, csv(*jwksHosts)...)
+	idpClient, err := consoleapi.IssuerClient(strings.TrimSpace(*issuerCA))
+	if err != nil {
+		return err
+	}
+	ver, err := consoleapi.NewVerifier(strings.TrimSpace(*issuer), strings.TrimSpace(*audience), idpClient, csv(*jwksHosts)...)
 	if err != nil {
 		return err
 	}
@@ -193,7 +201,7 @@ func consoleAPICmd(ctx context.Context, args []string, stdout io.Writer) error {
 		}
 		defer wpool.Close()
 	}
-	srv, err := consoleapi.New(consoleapi.Config{Verifier: ver, RoleClaim: *roleClaim, TenantClaim: *tenantClaim,
+	srv, err := consoleapi.New(consoleapi.Config{Verifier: ver, RoleClaim: *roleClaim, RolePrefix: *rolePrefix, TenantClaim: *tenantClaim,
 		Tenants: tenants, Origins: csv(*origins), LowBalance: low, Log: log, Wallet: wallet, WalletTenants: wten,
 		// Gate's own Vault settings, if this process has them: only whether
 		// the signer is configured and the client certificate's expiry.

@@ -81,6 +81,24 @@ if doc "$tmp/vault.yaml" NetworkPolicy t-agentgate-console-api | grep -q 'port: 
 helm template t "$chart" -f "$chart/ci/vault-values.yaml" --set consoleApi.wallet.enabled=true,consoleApi.wallet.usdc=0x00000000000000000000000000000000000000bb |
   grep -qF 'AG_CONSOLE_API_WALLET_USDC, value: "0x00000000000000000000000000000000000000bb"' || bad "consoleApi.wallet.usdc is not rendered"
 
+# consoleApi.issuerCA and rolePrefix: the CA file is mounted read-only from
+# its Secret or ConfigMap key and named by AG_CONSOLE_API_ISSUER_CA; the
+# prefix is passed. Off by default: neither is set.
+dep() { awk '/^kind: Deployment$/{d=1; buf=""} d{buf=buf"\n"$0} /^---$/{if (d && buf ~ /console-api/) print buf; d=0} END{if (d && buf ~ /console-api/) print buf}'; }
+for src in secretName configMapName; do
+  ca=$(helm template t "$chart" -f "$chart/ci/vault-values.yaml" --set consoleApi.issuerCA.$src=kc-ca,consoleApi.issuerCA.key=ca.crt,consoleApi.rolePrefix=console- | dep) ||
+    bad "consoleApi.issuerCA.$src does not render"
+  grep -qF 'AG_CONSOLE_API_ISSUER_CA, value: /etc/agentgate/issuer-ca/ca.crt}' <<<"$ca" || bad "issuerCA ($src): AG_CONSOLE_API_ISSUER_CA is not set"
+  grep -qF '{name: issuer-ca, mountPath: /etc/agentgate/issuer-ca, readOnly: true}' <<<"$ca" || bad "issuerCA ($src): not mounted read-only"
+  grep -qF -- '- {key: "ca.crt", path: "ca.crt"}' <<<"$ca" || bad "issuerCA ($src): not just its key"
+  grep -qF 'AG_CONSOLE_API_ROLE_PREFIX, value: "console-"' <<<"$ca" || bad "consoleApi.rolePrefix is not passed"
+done
+grep -A3 'name: issuer-ca$' <<<"$(helm template t "$chart" -f "$chart/ci/vault-values.yaml" --set consoleApi.issuerCA.secretName=kc-ca,consoleApi.issuerCA.key=ca.crt)" |
+  grep -q 'secretName: "kc-ca"' || bad "issuerCA.secretName: the volume is not that Secret"
+grep -A3 'name: issuer-ca$' <<<"$(helm template t "$chart" -f "$chart/ci/vault-values.yaml" --set consoleApi.issuerCA.configMapName=kc-ca,consoleApi.issuerCA.key=ca.crt)" |
+  grep -q 'name: "kc-ca"' || bad "issuerCA.configMapName: the volume is not that ConfigMap"
+if grep -qE 'ISSUER_CA|ROLE_PREFIX|issuer-ca' "$tmp/vault.yaml"; then bad "the defaults set an issuer CA or a role prefix"; fi
+
 # Each validation refuses a bad setting with its own message.
 # must_fail <base: sim|vault> <expected message part> <helm args...>
 must_fail() {
@@ -111,6 +129,16 @@ must_fail vault "consoleApi.origins" --set 'consoleApi.origins={http://localhost
 helm template t "$chart" -f "$chart/ci/vault-values.yaml" --set 'consoleApi.origins={http://localhost:5173}' >/dev/null ||
   bad "consoleApi.origins http://localhost:5173 does not render"
 must_fail vault "networkPolicy.egress.identityProvider is required" --set networkPolicy.egress.identityProvider=null
+must_fail vault "consoleApi.issuerCA.key must be a plain file name" --set consoleApi.issuerCA.secretName=kc-ca
+must_fail vault "consoleApi.issuerCA.key must be a plain file name" --set consoleApi.issuerCA.secretName=kc-ca,consoleApi.issuerCA.key=../ca.crt
+for k in . .. ..data .ca.crt; do # a Secret volume's own entries (..data) and hidden names
+  must_fail vault "consoleApi.issuerCA.key must be a plain file name" --set consoleApi.issuerCA.secretName=kc-ca,consoleApi.issuerCA.key=$k
+done
+must_fail vault "set secretName or configMapName, not both" --set consoleApi.issuerCA.secretName=a,consoleApi.issuerCA.configMapName=b,consoleApi.issuerCA.key=ca.crt
+must_fail vault "consoleApi.issuerCA.key is set without" --set consoleApi.issuerCA.key=ca.crt
+must_fail vault "consoleApi.rolePrefix may not contain" --set 'consoleApi.rolePrefix=a b'
+printf 'consoleApi:\n  rolePrefix: "console-\\n"\n' > "$tmp/nl.yaml"
+must_fail vault "consoleApi.rolePrefix may not contain" -f "$tmp/nl.yaml"
 must_fail vault "consoleApi.wallet.usdc (or paidtool.token) is required" --set consoleApi.wallet.enabled=true
 must_fail vault "consoleApi.wallet.usdc must be a 0x address" --set consoleApi.wallet.enabled=true,consoleApi.wallet.usdc=usdc
 must_fail vault "networkPolicy.egress.chainRpc is required" --set consoleApi.wallet.enabled=true,paidtool.token=0x00000000000000000000000000000000000000aa,networkPolicy.egress.chainRpc=null

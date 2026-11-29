@@ -141,6 +141,17 @@ consoleApi:
   issuer: ""                   # required when enabled: OIDC issuer URL (AG_CONSOLE_API_ISSUER)
   audience: ""                 # required when enabled (AG_CONSOLE_API_AUDIENCE)
   roleClaim: roles             # AG_CONSOLE_API_ROLE_CLAIM
+  # AG_CONSOLE_API_ROLE_PREFIX: only roles with exactly this prefix count, e.g.
+  # console- (console-operator is Operator, a bare operator is ignored), for a
+  # realm shared with another product. Empty: the bare role names.
+  rolePrefix: ""
+  # A private CA the IdP's TLS certificate is checked against (discovery and
+  # JWKS only), besides the system roots: one key of an existing Secret or
+  # ConfigMap, mounted read-only (AG_CONSOLE_API_ISSUER_CA). Set one name.
+  issuerCA:
+    secretName: ""
+    configMapName: ""
+    key: ""                    # e.g. ca.crt
   tenantClaim: org             # AG_CONSOLE_API_TENANT_CLAIM
   # required when enabled: tenant id -> Gate account ids it may see
   tenants: {}                  # e.g. {acme: [6f1c2b3a-...]}
@@ -202,5 +213,5 @@ networkPolicy:
     vault: []                  # QuorumVault core (payments on a chain)
     tokenProvider: []          # the identity provider's token endpoint (payments on a chain)
     chainRpc: []               # gateway reconciler and paid tool
-    identityProvider: []       # console API: the OIDC issuer's discovery and JWKS (required with consoleApi.enabled)
+    identityProvider: []       # console API: the OIDC issuer's discovery and JWKS (required with consoleApi.enabled); any rule, e.g. an in-cluster IdP by namespaceSelector and its port
     extra: []                  # anything else, e.g. model providers

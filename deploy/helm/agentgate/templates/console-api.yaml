@@ -11,6 +11,12 @@
 {{- fail (printf "consoleApi.origins: %q must be an exact https origin such as https://console.example.com" .) }}
 {{- end }}
 {{- end }}
+{{- $ca := $c.issuerCA | default dict }}
+{{- if and $ca.secretName $ca.configMapName }}{{ fail "consoleApi.issuerCA: set secretName or configMapName, not both" }}{{ end }}
+{{- if or $ca.secretName $ca.configMapName }}
+{{- if not (regexMatch "^[A-Za-z0-9_-][A-Za-z0-9._-]*$" ($ca.key | default "")) }}{{ fail "consoleApi.issuerCA.key must be a plain file name (the key in the Secret or ConfigMap)" }}{{ end }}
+{{- else if $ca.key }}{{ fail "consoleApi.issuerCA.key is set without secretName or configMapName" }}{{ end }}
+{{- if and $c.rolePrefix (regexMatch "[ ,\t\r\n]" $c.rolePrefix) }}{{ fail "consoleApi.rolePrefix may not contain spaces, commas or line breaks" }}{{ end }}
 {{- $vault := include "agentgate.vault" . }}
 apiVersion: v1
 kind: ConfigMap
@@ -69,6 +75,12 @@ spec:
             - {name: AG_CONSOLE_API_ISSUER, value: {{ $c.issuer | quote }}}
             - {name: AG_CONSOLE_API_AUDIENCE, value: {{ $c.audience | quote }}}
             - {name: AG_CONSOLE_API_ROLE_CLAIM, value: {{ $c.roleClaim | quote }}}
+            {{- with $c.rolePrefix }}
+            - {name: AG_CONSOLE_API_ROLE_PREFIX, value: {{ . | quote }}}
+            {{- end }}
+            {{- if or $ca.secretName $ca.configMapName }}
+            - {name: AG_CONSOLE_API_ISSUER_CA, value: /etc/agentgate/issuer-ca/{{ $ca.key }}}
+            {{- end }}
             - {name: AG_CONSOLE_API_TENANT_CLAIM, value: {{ $c.tenantClaim | quote }}}
             - {name: AG_CONSOLE_API_TENANTS, value: /etc/agentgate/console-api/tenants.json}
             - {name: AG_CONSOLE_API_ORIGINS, value: {{ join "," $c.origins | quote }}}
@@ -128,6 +140,9 @@ spec:
             {{- toYaml $c.resources | nindent 12 }}
           volumeMounts:
             - {name: tenants, mountPath: /etc/agentgate/console-api, readOnly: true}
+            {{- if or $ca.secretName $ca.configMapName }}
+            - {name: issuer-ca, mountPath: /etc/agentgate/issuer-ca, readOnly: true}
+            {{- end }}
             - {name: tmp, mountPath: /tmp}
             {{- if $vault }}
             - {name: vault-cert, mountPath: /etc/agentgate/vault, readOnly: true}
@@ -137,6 +152,19 @@ spec:
           configMap: {name: {{ include "agentgate.fullname" . }}-console-api}
         - name: tmp
           emptyDir: {sizeLimit: 16Mi}
+        {{- if $ca.secretName }}
+        - name: issuer-ca
+          secret:
+            secretName: {{ $ca.secretName | quote }}
+            items:
+              - {key: {{ $ca.key | quote }}, path: {{ $ca.key | quote }}}
+        {{- else if $ca.configMapName }}
+        - name: issuer-ca
+          configMap:
+            name: {{ $ca.configMapName | quote }}
+            items:
+              - {key: {{ $ca.key | quote }}, path: {{ $ca.key | quote }}}
+        {{- end }}
         {{- if $vault }}
         - name: vault-cert
           secret:

@@ -115,7 +115,7 @@ func TestRolesAndTenantFromClaims(t *testing.T) {
 		{map[string]any{"roles": []any{"superuser"}}, "roles", []Role{RoleViewer}},
 		{map[string]any{}, "roles", []Role{RoleViewer}},
 	} {
-		got := rolesFrom(c.claims, c.claim)
+		got, _ := rolesFrom(c.claims, c.claim, "")
 		if strings.Join(roleNames(got), ",") != strings.Join(roleNames(c.want), ",") {
 			t.Errorf("%v: got %v, want %v", c.claims, got, c.want)
 		}
@@ -170,7 +170,8 @@ func TestRefusedTokenLogging(t *testing.T) {
 		h.ServeHTTP(httptest.NewRecorder(), req)
 	}
 	out := buf.String()
-	if n := strings.Count(out, "level=INFO"); n != 1 {
+	// The start-up role mapping line is Info too; it is not a refusal.
+	if n := strings.Count(out, "level=INFO") - strings.Count(out, "role mapping"); n != 1 {
 		t.Errorf("%d Info lines for 5 refusals in a minute, want 1:\n%s", n, out)
 	}
 	if n := strings.Count(out, "level=DEBUG"); n != 5 {

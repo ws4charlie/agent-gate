@@ -25,8 +25,12 @@ import (
 
 // Config is how the API is started.
 type Config struct {
-	Verifier    *Verifier
-	RoleClaim   string   // default "roles"; Keycloak's realm_access.roles is always a fallback
+	Verifier  *Verifier
+	RoleClaim string // default "roles"; Keycloak's realm_access.roles is always a fallback
+	// RolePrefix, when set, is the exact prefix a role entry must carry
+	// ("console-" → console-operator is Operator); entries without it are
+	// ignored. Empty: the bare names admin, operator, approver, viewer.
+	RolePrefix  string
 	TenantClaim string   // default "org"
 	Tenants     Tenants  // tenant id -> account ids
 	Origins     []string // console origins allowed by CORS, exact match
@@ -110,6 +114,18 @@ func New(cfg Config, pool, wpool *pgxpool.Pool) (*Server, error) {
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
+	cfg.RolePrefix = strings.TrimSpace(cfg.RolePrefix) // " console- " from an env file; "  " is no prefix
+	if err := checkRolePrefix(cfg.RolePrefix); err != nil {
+		return nil, err
+	}
+	// The role mapping in effect, once: a misnamed claim or prefix shows here
+	// instead of as every user silently being a Viewer.
+	var mapping []string
+	for _, r := range knownRoles {
+		mapping = append(mapping, cfg.RolePrefix+string(r)+"="+string(r))
+	}
+	cfg.Log.Info("console-api: role mapping", "claim", cfg.RoleClaim, "fallback_claim", "realm_access.roles",
+		"prefix", cfg.RolePrefix, "roles", strings.Join(mapping, " "), "no_known_role", string(RoleViewer))
 	seen := map[string]bool{}
 	for _, t := range cfg.WalletTenants {
 		if _, ok := cfg.Tenants[t]; !ok || seen[t] {
@@ -269,8 +285,12 @@ func (s *Server) authed(min Role, h func(http.ResponseWriter, *http.Request, Pri
 			writeErr(w, http.StatusUnauthorized, "invalid_token", "the token is not valid")
 			return
 		}
-		p := Principal{Subject: claims["sub"].(string), Name: nameFrom(claims), Roles: rolesFrom(claims, s.cfg.RoleClaim),
+		roles, known := rolesFrom(claims, s.cfg.RoleClaim, s.cfg.RolePrefix)
+		p := Principal{Subject: claims["sub"].(string), Name: nameFrom(claims), Roles: roles,
 			Tenant: tenantFrom(claims, s.cfg.TenantClaim)}
+		if !known {
+			s.cfg.Log.Debug("console-api: no known role in the token; treated as Viewer", "sub", p.Subject)
+		}
 		accts, ok := s.cfg.Tenants[p.Tenant]
 		if p.Tenant == "" || !ok {
 			if min != RoleViewer {

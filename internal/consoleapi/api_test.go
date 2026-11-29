@@ -60,6 +60,13 @@ func (b *syncBuffer) String() string { b.mu.Lock(); defer b.mu.Unlock(); return 
 
 func newRig(t *testing.T) *rig {
 	t.Helper()
+	return newRigPrefix(t, "")
+}
+
+// newRigPrefix is newRig with Config.RolePrefix set; its IdP's tokens carry
+// the prefixed role names.
+func newRigPrefix(t *testing.T, prefix string) *rig {
+	t.Helper()
 	pool := dbtest.New(t)
 	seed(t, pool)
 	// The server gets a read-only pool, as `agentgate console-api` does.
@@ -82,11 +89,12 @@ func newRig(t *testing.T) *rig {
 	}
 	t.Cleanup(rw.Close)
 	idp := newIdP(t)
+	idp.rolePrefix = prefix
 	ver := newTestVerifier(t, idp)
 	logBuf := &syncBuffer{}
 	stub := newRPCStub(t, "/v2/sekret-provider-key")
 	wcfg := testWalletConfig(stub.url())
-	s, err := New(Config{Verifier: ver, Tenants: testTenants, Origins: []string{"https://console.example.com"},
+	s, err := New(Config{Verifier: ver, RolePrefix: prefix, Tenants: testTenants, Origins: []string{"https://console.example.com"},
 		LowBalance: money.Nanos(5e9), VaultConfigured: true, VaultCertFile: writeCert(t, 10*24*time.Hour),
 		Wallet: &wcfg, WalletTenants: []string{"acme"}, Log: slog.New(slog.NewTextHandler(logBuf, nil))}, ro, rw)
 	if err != nil {
@@ -271,7 +279,12 @@ func TestNoCrossTenantRows(t *testing.T) {
 // Every endpoint: each role reads; no token 401; a token with no tenant, or
 // an unknown one, 403.
 func TestRolesAndTenantsOnEveryEndpoint(t *testing.T) {
-	r := newRig(t)
+	for _, prefix := range []string{"", "console-"} {
+		t.Run("prefix="+prefix, func(t *testing.T) { rolesAndTenantsOnEveryEndpoint(t, newRigPrefix(t, prefix)) })
+	}
+}
+
+func rolesAndTenantsOnEveryEndpoint(t *testing.T, r *rig) {
 	noTenant := r.idp.sign("k1", "RS256", r.idp.claims("", "admin"))
 	for _, c := range endpointCases("acme", "globex") {
 		if c.want != 200 {
