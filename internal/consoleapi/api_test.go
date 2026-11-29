@@ -146,10 +146,10 @@ func seed(t *testing.T, pool *pgxpool.Pool) {
 	exec(`INSERT INTO holds (id, account_id, idem_key, kind, amount_nanos, expires_at) VALUES
 		('acme-hold', 'acme-a1', 'i1', 'payment', 1, $1), ('globex-hold1', 'globex-g1', 'i2', 'payment', 1, $1),
 		('globex-hold2', 'globex-g1', 'i3', 'payment', 1, $1)`, now.Add(time.Hour))
-	exec(`INSERT INTO approvals (agent_id, account_id, idem_key, request_id, kind, amount_nanos, fingerprint, hold_id, expires_at) VALUES
-		('acme-bot', 'acme-a1', 'i1', 'r', 'payment', 1, 'f', 'acme-hold', $1),
-		('globex-bot', 'globex-g1', 'i2', 'r', 'payment', 1, 'f', 'globex-hold1', $1),
-		('globex-bot', 'globex-g1', 'i3', 'r', 'payment', 1, 'f', 'globex-hold2', $1)`, now.Add(time.Hour))
+	exec(`INSERT INTO approvals (id, agent_id, account_id, idem_key, request_id, kind, subject, payee, amount_nanos, fingerprint, hold_id, expires_at) VALUES
+		('acme-appr-1', 'acme-bot', 'acme-a1', 'i1', 'r', 'payment', 'echo', '0xacmepayee', 1, 'f', 'acme-hold', $1),
+		('globex-appr-1', 'globex-bot', 'globex-g1', 'i2', 'r', 'payment', 'echo', '0xglobexpayee', 1, 'f', 'globex-hold1', $1),
+		('globex-appr-2', 'globex-bot', 'globex-g1', 'i3', 'r', 'payment', 'echo', '0xglobexpayee', 1, 'f', 'globex-hold2', $1)`, now.Add(time.Hour))
 	type ev struct {
 		req, acct, agent, kind, provider, model, status string
 		cost                                            int64
@@ -231,6 +231,10 @@ func endpointCases(own, other string) []struct {
 		{"/console/v1/policies?account=" + a1[other], 404},
 		{"/console/v1/policies?agent=" + other + "-bot", 404},
 		{"/console/v1/vault/status", 200},
+		{"/console/v1/approvals", 200},
+		{"/console/v1/approvals?status=waiting", 200},
+		{"/console/v1/approvals/" + own + "-appr-1", 200},
+		{"/console/v1/approvals/" + other + "-appr-1", 404},
 	}
 }
 

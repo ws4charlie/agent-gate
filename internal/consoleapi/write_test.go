@@ -399,7 +399,8 @@ func TestWritesAreAudited(t *testing.T) {
 // The only lines that may use s.wpool: the write path's BEGIN, and the 503
 // check for a server started without writes.
 var allowedWpoolLines = map[string]map[string]bool{
-	"write.go":  {"tx, err := s.wpool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadWrite})": true},
+	"write.go": {"tx, err := s.wpool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadWrite})": true,
+		"return &approval.Queue{Store: approval.NewStore(s.wpool), Ledger: ledger.New(s.wpool)}": true},
 	"server.go": {"if s.wpool == nil {": true},
 }
 

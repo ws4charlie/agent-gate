@@ -8,7 +8,7 @@ Console API 是产品控制台（allowra-console）读取数据的接口。它�
 
 每个请求都带着公司身份提供方（OIDC）签发的访问令牌。API 用提供方公布的公钥验证签名，并检查签发方、受众和有效期。未签名的令牌、用共享密钥签名的令牌、以及提供方已撤下的密钥签的令牌，都会被拒绝。提供方轮换密钥后，API 会自己取到新密钥。
 
-令牌里的一个声明给出用户的角色：Admin、Operator、Approver 或 Viewer。Keycloak 的 `realm_access.roles` 也可以用；没有这些角色的用户算 Viewer。所有角色都能读，只有 Operator 或 Admin 能修改。
+令牌里的一个声明给出用户的角色：Admin、Operator、Approver 或 Viewer。Keycloak 的 `realm_access.roles` 也可以用；没有这些角色的用户算 Viewer。所有角色都能读；只有 Operator 或 Admin 能修改 agent 和策略，只有 Approver 能审批。
 
 ## 每个客户只看到自己的数据
 
@@ -36,6 +36,14 @@ Operator 或 Admin 可以停用和恢复 agent、改名，以及替换它的策�
 收款方是校验和格式的 EVM 地址，或银行收款人 id。未知字段、超长列表和格式不对的条目都会被拒绝。
 
 每一次成功的修改都会记入专门的审计表：谁改的、租户、哪个 agent、修改前后的状态和请求 id。修改和它的记录一起提交。审计表只记录已提交的修改：被拒绝的尝试（角色或租户不对、agent 不存在、版本过期或缺失、请求体不对）写进日志，每次一行，记下谁、做什么、哪个 agent 和原因，从不记请求体。读取在只读的数据库会话里进行；修改走另一个会话，只有一条代码路径。要让 API 完全不做修改，设置 `AG_CONSOLE_API_READ_ONLY`。完整说明在 [api/console-v1.yaml](../../api/console-v1.yaml)（OpenAPI 3.1），有测试保证它和服务端一致。
+
+## 审批
+
+超过 agent 审批门槛的请求会等人决定，钱一直冻结着（见[策略](policy.md#需要人批准时)）。`GET /console/v1/approvals` 按时间从新到旧列出本租户的队列：`status=waiting`（默认，正好是概览里 `open_approvals` 数的那些）或 `status=decided`。每一项写明 agent、通道、金额、收款方、付款用的链和资产、触发的门槛，以及策略引擎给的理由。
+
+只有 Approver 角色能做决定：`POST /console/v1/approvals/{id}/allow` 或 `/deny`，可以附一句最多 280 个字符的备注。Admin 不包含 Approver。做决定不需要 `If-Match`：一项从等待变成已决定只会发生一次，再决定一次，或者过期后再决定，都返回 409 和这一项当前的状态。决定会记下 `console:<sub>` 作为审批人，并在同一个事务里写一条带备注的审计记录。
+
+批准后冻结的钱保持不动，agent 用同一个 `Idempotency-Key` 重发的请求只执行一次，其他规则照样检查。拒绝会释放冻结的钱，不付任何款。这和 `agentgate approve allow|deny` 是同一个队列、同样的效果。一个人不能决定自己发起的请求；目前没有请求记录发起它的人，所以这项检查已经就位，但还没有可比对的对象。
 
 ## 运行
 

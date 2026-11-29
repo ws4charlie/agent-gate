@@ -44,8 +44,11 @@ type Config struct {
 type Server struct {
 	cfg   Config
 	pool  *pgxpool.Pool // read-only transactions: every read
-	wpool *pgxpool.Pool // read-write: used only by writeAgent (write.go)
+	wpool *pgxpool.Pool // read-write: used only by the write path (write.go)
 	now   func() time.Time
+	// requester finds who caused an approval (separation of duties); nil
+	// is requesterOf. Tests set it.
+	requester requesterFunc
 
 	refusedMu   sync.Mutex
 	refused     int       // tokens refused since the last summary line
@@ -119,6 +122,10 @@ func (s *Server) endpoints() []endpoint {
 	write := func(method, p string, h func(http.ResponseWriter, *http.Request, Principal)) endpoint {
 		return endpoint{Route{method, p, nil}, RoleOperator, s.needWritePool(h)}
 	}
+	// Decisions need the Approver role; Admin does not imply it (as in Vault).
+	decide := func(p string, h func(http.ResponseWriter, *http.Request, Principal)) endpoint {
+		return endpoint{Route{http.MethodPost, p, nil}, RoleApprover, s.needWritePool(h)}
+	}
 	return []endpoint{
 		get("/console/v1/me", s.handleMe),
 		get("/console/v1/overview", s.handleOverview),
@@ -127,12 +134,16 @@ func (s *Server) endpoints() []endpoint {
 		get("/console/v1/payments", s.handlePayments, "rail", "outcome", "agent", "from", "to", "limit", "cursor"),
 		get("/console/v1/policies", s.handlePolicies, "agent", "account"),
 		get("/console/v1/vault/status", s.handleVaultStatus),
+		get("/console/v1/approvals", s.handleApprovals, "status", "cursor"),
+		get("/console/v1/approvals/{id}", s.handleApproval),
 		write(http.MethodPost, "/console/v1/agents/{id}/kill", s.handleKill),
 		write(http.MethodPost, "/console/v1/agents/{id}/resume", s.handleResume),
 		write(http.MethodPatch, "/console/v1/agents/{id}", s.handleRename),
 		write(http.MethodPut, "/console/v1/policies/agents/{id}", s.handleSetAgentPolicy),
 		get("/console/v1/policies/accounts/{id}", s.handleAccountPolicy),
 		write(http.MethodPut, "/console/v1/policies/accounts/{id}", s.handleSetAccountPolicy),
+		decide("/console/v1/approvals/{id}/allow", s.handleAllow),
+		decide("/console/v1/approvals/{id}/deny", s.handleDeny),
 	}
 }
 
@@ -241,7 +252,10 @@ func (s *Server) authed(min Role, h func(http.ResponseWriter, *http.Request, Pri
 		p.Accounts = accts
 		if !allows(p, min) {
 			msg := "your role may not read this"
-			if min != RoleViewer {
+			if min == RoleApprover {
+				msg = "decisions need the Approver role"
+				s.logRefusedWrite(p, writeAction(r), r.PathValue("id"), "role")
+			} else if min != RoleViewer {
 				msg = "changes need the Operator or Admin role"
 				s.logRefusedWrite(p, writeAction(r), r.PathValue("id"), "role")
 			}
@@ -255,6 +269,12 @@ func (s *Server) authed(min Role, h func(http.ResponseWriter, *http.Request, Pri
 // writeAction names a write by its route, for the refusal log line.
 func writeAction(r *http.Request) string {
 	switch {
+	case strings.HasPrefix(r.URL.Path, "/console/v1/approvals/") && strings.HasSuffix(r.URL.Path, "/allow"):
+		return "approval_allow"
+	case strings.HasPrefix(r.URL.Path, "/console/v1/approvals/") && strings.HasSuffix(r.URL.Path, "/deny"):
+		return "approval_deny"
+	case strings.HasPrefix(r.URL.Path, "/console/v1/policies/accounts/"):
+		return "set_account_policy"
 	case strings.HasSuffix(r.URL.Path, "/kill"):
 		return "kill"
 	case strings.HasSuffix(r.URL.Path, "/resume"):

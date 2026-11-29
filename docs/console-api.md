@@ -8,7 +8,7 @@ The console API is what the product console (allowra-console) reads from. It run
 
 Every request carries an access token from your company's identity provider (OIDC). The API checks the token's signature against the provider's published keys, and checks its issuer, audience and expiry. Unsigned tokens, tokens signed with a shared secret, and keys the provider has withdrawn are refused. When the provider rotates its keys, the API picks up the new ones by itself.
 
-A claim in the token gives the user's roles: Admin, Operator, Approver or Viewer. Keycloak's `realm_access.roles` works as well, and a user with none of these roles is a Viewer. Every role may read. Only an Operator or an Admin may change something.
+A claim in the token gives the user's roles: Admin, Operator, Approver or Viewer. Keycloak's `realm_access.roles` works as well, and a user with none of these roles is a Viewer. Every role may read. Only an Operator or an Admin may change an agent or a policy, and only an Approver may decide an approval.
 
 ## Each customer sees only its own data
 
@@ -36,6 +36,14 @@ Limits are dollar amounts as text, such as `"25.50"`. No limit is `null`. A limi
 Payees are EVM addresses written in their checksummed form, or bank recipient ids. Assets are CAIP-19 ids, `eip155:<chain id>/erc20:<contract>`, or the pair `eip155:<chain id>:<contract>`; they are stored in lower case, and an empty list allows any asset. Unknown fields, oversized lists and malformed entries are refused.
 
 Every change that went through is recorded in its own audit table with who made it, the tenant, the agent, the state before and after, and a request id. The change and its record commit together. The audit table holds committed changes only: a refused attempt (wrong role or tenant, an agent that does not exist, a stale or missing version, a bad body) is written to the log instead, one line with who, what, which agent and why, never the body. Reads run in read-only database sessions; changes use a separate session in one code path. To run the API without any changes, set `AG_CONSOLE_API_READ_ONLY`. The full description is [api/console-v1.yaml](../api/console-v1.yaml) (OpenAPI 3.1), and a test keeps it equal to the server.
+
+## Approvals
+
+A request above an agent's approval threshold waits for a person, with its money held (see [Policy](policy.md#when-a-person-must-approve)). `GET /console/v1/approvals` lists the tenant's queue, newest first: `status=waiting` (the default, exactly what the overview's `open_approvals` counts) or `status=decided`. Each entry shows the agent, the rail, the amount, the payee, the chain and asset of a payment, the threshold that was hit and the engine's reason.
+
+Only the Approver role decides: `POST /console/v1/approvals/{id}/allow` or `/deny`, with an optional note of up to 280 characters. Admin does not imply Approver. A decision needs no `If-Match`: an entry goes from waiting to decided once, and a second decision, or one past the expiry, gets 409 with the entry as it is. The decision records `console:<sub>` as the approver and writes one audit row, with the note, in the same transaction.
+
+An allow keeps the hold, and the agent's replay with the same `Idempotency-Key` runs once, still subject to every other rule. A deny releases the hold and nothing is paid. This is the same queue and the same effect as `agentgate approve allow|deny`. A person may not decide a request they caused; today no request records a human requester, so the check is in place but compares against no one.
 
 ## Running it
 
