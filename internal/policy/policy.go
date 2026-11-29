@@ -56,6 +56,7 @@
 package policy
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -102,6 +103,12 @@ type Scope struct {
 	ApprovalThreshold *money.Nanos `json:"approval_threshold_nanos,omitempty"`  // a single request above this needs a human
 	MaxPerPayment     *money.Nanos `json:"max_per_payment_nanos,omitempty"`     // a single payment, any rail, above this is refused
 
+	// Schema is the scope format that wrote this scope: ScopeSchema for every
+	// writer since migration 0017. A scope without it (0) was written by an
+	// older writer, for which a limit of 0 meant "no limit"; DecodeScope reads
+	// it that way. Writers set it with Stamp.
+	Schema int `json:"schema,omitempty"`
+
 	// Secrets says what happens when a tool call carries a key or password:
 	// SecretsConfirm (the default, "") holds it and tells the agent, which may
 	// resend it with a confirm code; SecretsBlock refuses it outright.
@@ -122,6 +129,40 @@ func (s Scope) SecretMode() string {
 	return SecretsConfirm
 }
 
+// ScopeSchema is the scope format of migration 0017: an absent limit is no
+// limit and a stored 0 is a real zero.
+const ScopeSchema = 17
+
+// Stamp marks the scope as written in the current format. Every writer calls
+// it right before storing a scope.
+func (s *Scope) Stamp() { s.Schema = ScopeSchema }
+
+// DecodeScope reads a stored scope. A scope without the schema marker was
+// written by a writer from before migration 0017 (an old binary still running
+// during a deploy, say), for which a limit of 0 or less meant "no limit": such
+// limits are read as nil and named in legacy, so the caller can log a warning.
+// A marked scope is read as written, so a 0 there is a real zero.
+func DecodeScope(b []byte) (sc Scope, legacy []string, err error) {
+	if err := json.Unmarshal(b, &sc); err != nil {
+		return Scope{}, nil, err
+	}
+	if sc.Schema >= ScopeSchema {
+		return sc, nil, nil
+	}
+	for _, f := range []struct {
+		name string
+		l    **money.Nanos
+	}{{"daily_budget_nanos", &sc.DailyBudget}, {"monthly_budget_nanos", &sc.MonthlyBudget}, {"task_budget_nanos", &sc.TaskBudget},
+		{"velocity_per_minute_nanos", &sc.VelocityPerMinute}, {"approval_threshold_nanos", &sc.ApprovalThreshold},
+		{"max_per_payment_nanos", &sc.MaxPerPayment}} {
+		if *f.l != nil && **f.l <= 0 {
+			*f.l = nil
+			legacy = append(legacy, f.name)
+		}
+	}
+	return sc, legacy, nil
+}
+
 // AccountPolicy is the policy of a ledger account, applied to every agent of
 // that account on top of the agent's own Scope (see "Account policy" above).
 // Limits: nil is no limit, any value is enforced. Lists: empty adds no
@@ -132,10 +173,10 @@ type AccountPolicy struct {
 	Payees []string `json:"payees,omitempty"`
 	Assets []string `json:"assets,omitempty"`
 
-	DailyBudget       *money.Nanos `json:"daily_budget_nanos,omitempty"`   // all of the account's agents, per UTC day
-	MonthlyBudget     *money.Nanos `json:"monthly_budget_nanos,omitempty"` // all of the account's agents, per UTC month
-	TaskBudget        *money.Nanos `json:"task_budget_nanos,omitempty"`    // a cap on each agent's own task budget
-	VelocityPerMinute *money.Nanos `json:"velocity_per_minute_nanos,omitempty"`
+	DailyBudget       *money.Nanos `json:"daily_budget_nanos,omitempty"`        // all of the account's agents, per UTC day
+	MonthlyBudget     *money.Nanos `json:"monthly_budget_nanos,omitempty"`      // all of the account's agents, per UTC month
+	TaskBudget        *money.Nanos `json:"task_budget_nanos,omitempty"`         // applies to each agent separately: caps the agent's own task budget
+	VelocityPerMinute *money.Nanos `json:"velocity_per_minute_nanos,omitempty"` // applies to each agent separately: not pooled across the account
 	ApprovalThreshold *money.Nanos `json:"approval_threshold_nanos,omitempty"`
 	MaxPerPayment     *money.Nanos `json:"max_per_payment_nanos,omitempty"`
 }

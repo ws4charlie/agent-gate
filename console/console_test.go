@@ -18,6 +18,7 @@ import (
 	"github.com/ws4charlie/agent-gate/internal/ledger"
 	"github.com/ws4charlie/agent-gate/internal/money"
 	"github.com/ws4charlie/agent-gate/internal/policy"
+	"github.com/ws4charlie/agent-gate/internal/policy/policytest"
 )
 
 func TestGuard(t *testing.T) {
@@ -821,5 +822,42 @@ func TestOverviewIdentity(t *testing.T) {
 		if bad != "" && strings.Contains(string(raw), bad) {
 			t.Errorf("overview JSON contains %q", bad)
 		}
+	}
+}
+
+// P5-fix1: the scope form of this page carries only the old fields. Saving
+// it keeps everything else, the monthly budget, the per-payment maximum and
+// the asset list among them.
+func TestScopeEditKeepsFieldsTheFormDoesNotCarry(t *testing.T) {
+	carried := []string{"Models", "Tools", "Payees", "DailyBudget", "TaskBudget", "VelocityPerMinute", "ApprovalThreshold", "Secrets"}
+	e := scopeEdit{Models: []string{"m"}, Tools: []string{"t"}, Payees: []string{"0x70997970C51812dc3A010C7d01b50e0d17dc79C8"},
+		DailyBudget: "1", TaskBudget: "", VelocityPerMinute: "0", ApprovalThreshold: "none", Secrets: "block"}
+	got := policytest.CheckEdit(t, carried, e.apply)
+	if got.VelocityPerMinute == nil || *got.VelocityPerMinute != 0 || got.TaskBudget != nil || got.ApprovalThreshold != nil {
+		t.Fatalf("the form's own limits: %+v", got)
+	}
+
+	// Through the handler and the database.
+	s := newTestServer(t, nil)
+	ctx := context.Background()
+	newAgent(t, s, "capped")
+	if _, err := s.agents.EditScope(ctx, "capped", func(sc *policy.Scope) error {
+		sc.MonthlyBudget, sc.MaxPerPayment = policy.Limit(7*money.Nanos(1e9)), policy.Limit(0)
+		sc.Assets = []string{"eip155:31337/erc20:0x5fbdb2315678afecb367f032d93f642f64180aa3"}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, apiReq(s, "PUT", "/api/agents/capped/scope",
+		`{"models":["*"],"payees":["0x70997970C51812dc3A010C7d01b50e0d17dc79C8"],"daily_budget_usd":"2"}`))
+	if w.Code != http.StatusOK {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	a, err := s.agents.Get(ctx, "capped")
+	sc := a.Scope
+	if err != nil || sc.MonthlyBudget == nil || *sc.MonthlyBudget != 7*money.Nanos(1e9) || sc.MaxPerPayment == nil || *sc.MaxPerPayment != 0 ||
+		len(sc.Assets) != 1 || sc.DailyBudget == nil || *sc.DailyBudget != 2*money.Nanos(1e9) || len(sc.Payees) != 1 {
+		t.Fatalf("after an old-console edit: %+v %v", sc, err)
 	}
 }

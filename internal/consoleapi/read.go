@@ -3,7 +3,6 @@ package consoleapi
 import (
 	"context"
 	"crypto/x509"
-	"encoding/json"
 	"encoding/pem"
 	"net/http"
 	"os"
@@ -169,8 +168,8 @@ func (s *Server) agentsOn(ctx context.Context, db querier, accts []string, id st
 			&a.PrevKeyUntil, &a.SpiffeID, &spent, &a.Rails); err != nil {
 			return a, err
 		}
-		var sc policy.Scope
-		if err := json.Unmarshal(scope, &sc); err != nil {
+		sc, err := s.decodeScope(a.ID, scope)
+		if err != nil {
 			return a, err
 		}
 		a.Version = agentState{Name: a.Name, Status: a.Status, Scope: sc}.version() // before near_limit, which is a view
@@ -257,8 +256,7 @@ func (s *Server) handlePolicies(w http.ResponseWriter, r *http.Request, p Princi
 		if err := row.Scan(&v.AgentID, &v.AgentName, &v.AccountID, &v.Status, &scope); err != nil {
 			return v, err
 		}
-		var sc policy.Scope
-		err := json.Unmarshal(scope, &sc)
+		sc, err := s.decodeScope(v.AgentID, scope)
 		v.Scope = viewScope(sc)
 		v.Version = agentState{Name: v.AgentName, Status: v.Status, Scope: sc}.version()
 		return v, err

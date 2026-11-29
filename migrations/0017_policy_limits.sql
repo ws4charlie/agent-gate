@@ -18,6 +18,11 @@ UPDATE agents SET scope = scope - 'approval_threshold_nanos'
 WHERE scope ? 'approval_threshold_nanos'
   AND (jsonb_typeof(scope->'approval_threshold_nanos') <> 'number' OR (scope->>'approval_threshold_nanos')::numeric <= 0);
 
+-- Every scope is now in the new format: mark it (policy.ScopeSchema). A scope
+-- written later without the mark comes from an old binary still running
+-- during the deploy; the new reader then treats its 0 limits as "no limit".
+UPDATE agents SET scope = scope || '{"schema": 17}'::jsonb;
+
 -- 2. Account-level policy: the policy.AccountPolicy JSON. No row: no account
 -- policy. An agent's effective limit is the stricter of its own and this.
 CREATE TABLE account_policies (

@@ -120,11 +120,12 @@ func TestMigration0017KeepsBehaviour(t *testing.T) {
 			t.Errorf("%s: month window %d, want %d", s.id, snap.MonthlySpent, s.day)
 		}
 	}
-	// What is left of each scope: only the limits that were set.
+	// What is left of each scope: only the limits that were set, and the
+	// marker of the current format.
 	for id, wantKeys := range map[string]string{
-		"all-zero": "[models payees tools]", "mixed": "[approval_threshold_nanos daily_budget_nanos models payees tools]",
-		"absent": "[models tools]", "negative": "[models tools]",
-		"all-set": "[approval_threshold_nanos daily_budget_nanos models payees secrets task_budget_nanos tools velocity_per_minute_nanos]",
+		"all-zero": "[models payees schema tools]", "mixed": "[approval_threshold_nanos daily_budget_nanos models payees schema tools]",
+		"absent": "[models schema tools]", "negative": "[models schema tools]",
+		"all-set": "[approval_threshold_nanos daily_budget_nanos models payees schema secrets task_budget_nanos tools velocity_per_minute_nanos]",
 	} {
 		var keys string
 		if err := pool.QueryRow(ctx, `SELECT array_agg(k ORDER BY k)::text FROM agents, jsonb_object_keys(scope) k WHERE id=$1`, id).Scan(&keys); err != nil {

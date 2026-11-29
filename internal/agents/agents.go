@@ -14,8 +14,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -69,6 +71,10 @@ type Agent struct {
 type Store struct {
 	pool *pgxpool.Pool
 	now  func() time.Time
+	// Log gets the warning for a scope from a writer older than migration
+	// 0017 (nil: slog.Default()), once per agent per process.
+	Log    *slog.Logger
+	warned sync.Map // agent id -> true
 }
 
 func NewStore(pool *pgxpool.Pool) *Store { return &Store{pool: pool, now: time.Now} }
@@ -96,6 +102,7 @@ func (s *Store) CreateWithTTL(ctx context.Context, accountID, name string, scope
 	}
 	secret = keyPrefix + base64.RawURLEncoding.EncodeToString(raw[:])
 	h := sha256.Sum256([]byte(secret))
+	scope.Stamp()
 	sj, err := json.Marshal(scope)
 	if err != nil {
 		return "", Agent{}, err
@@ -133,9 +140,11 @@ func scanMore(row pgx.Row, extra ...any) (Agent, error) {
 		return Agent{}, err
 	}
 	a.Status = policy.Status(st)
-	if err := json.Unmarshal(sj, &a.Scope); err != nil {
+	sc, _, err := policy.DecodeScope(sj) // the warning is logged where the scope is enforced (Snapshot)
+	if err != nil {
 		return Agent{}, fmt.Errorf("agent %s: bad scope: %w", a.ID, err)
 	}
+	a.Scope = sc
 	return a, nil
 }
 
@@ -332,25 +341,72 @@ func (s *Store) Resume(ctx context.Context, ref string) (Agent, error) {
 	return s.setStatus(ctx, ref, policy.StatusActive, "status = 'killed'")
 }
 
-// SetScope replaces an agent's scope. The next request is judged by the new
-// one: the policy snapshot reads the scope on every request. Spend already
-// counted in the budget windows stays, so lowering a budget below today's
-// spend refuses the next request. A revoked agent cannot be changed.
-func (s *Store) SetScope(ctx context.Context, ref string, scope policy.Scope) (Agent, error) {
-	sj, err := json.Marshal(scope)
+// EditScope changes an agent's scope: edit gets the stored scope and changes
+// what it means to change; everything else stays. Read, edit and write run in
+// one transaction with the row locked, so two edits cannot lose each other's
+// changes and no caller can drop a field it did not mention (there is no
+// whole-scope replace). The next request is judged by the new scope: the
+// policy snapshot reads it on every request. Spend already counted in the
+// budget windows stays, so lowering a budget below today's spend refuses the
+// next request. A revoked agent cannot be changed. An error from edit aborts
+// the change and is returned as it is.
+func (s *Store) EditScope(ctx context.Context, ref string, edit func(*policy.Scope) error) (Agent, error) {
+	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return Agent{}, err
 	}
-	a, err := scan(s.pool.QueryRow(ctx, `UPDATE agents SET scope=$2
-		WHERE (id=$1 OR name=$1) AND status <> 'revoked' RETURNING `+agentCols, ref, sj))
+	defer tx.Rollback(ctx)
+	var id string
+	var sj []byte
+	err = tx.QueryRow(ctx, `SELECT id, scope FROM agents WHERE (id=$1 OR name=$1) AND status <> 'revoked' FOR UPDATE`, ref).Scan(&id, &sj)
 	if errors.Is(err, pgx.ErrNoRows) {
-		cur, gerr := s.Get(ctx, ref)
-		if gerr != nil {
-			return Agent{}, gerr
-		}
-		return Agent{}, fmt.Errorf("%w: agent %s is %s", ErrBadState, cur.Name, cur.Status)
+		_ = tx.Rollback(ctx)
+		return Agent{}, s.notChangeable(ctx, ref)
 	}
-	return a, err
+	if err != nil {
+		return Agent{}, err
+	}
+	sc, err := s.decodeScope(id, sj)
+	if err != nil {
+		return Agent{}, err
+	}
+	if err := edit(&sc); err != nil {
+		return Agent{}, err
+	}
+	sc.Stamp()
+	nj, err := json.Marshal(sc)
+	if err != nil {
+		return Agent{}, err
+	}
+	a, err := scan(tx.QueryRow(ctx, `UPDATE agents SET scope=$2 WHERE id=$1 RETURNING `+agentCols, id, nj))
+	if err != nil {
+		return Agent{}, err
+	}
+	return a, tx.Commit(ctx)
+}
+
+// decodeScope reads a stored scope (policy.DecodeScope) and logs one warning
+// when it was written by a writer from before migration 0017.
+func (s *Store) decodeScope(agentID string, b []byte) (policy.Scope, error) {
+	sc, legacy, err := policy.DecodeScope(b)
+	if err != nil {
+		return policy.Scope{}, fmt.Errorf("agent %s: bad scope: %w", agentID, err)
+	}
+	if len(legacy) == 0 {
+		return sc, nil
+	}
+	if _, seen := s.warned.LoadOrStore(agentID, true); !seen {
+		s.log().Warn("agent scope written by a writer from before migration 0017: its 0 limits are read as no limit; save the policy again to fix it",
+			"agent_id", agentID, "limits", strings.Join(legacy, ","))
+	}
+	return sc, nil
+}
+
+func (s *Store) log() *slog.Logger {
+	if s.Log != nil {
+		return s.Log
+	}
+	return slog.Default()
 }
 
 // setStatus moves an agent to `to` when `from` (a SQL condition) holds. If the
@@ -495,8 +551,8 @@ func (s *Store) Snapshot(ctx context.Context, agentID, taskID string) (policy.Sn
 	snap := policy.Snapshot{AgentID: agentID, Status: policy.Status(st),
 		DailySpent: money.Nanos(daily), MonthlySpent: money.Nanos(month), TaskSpent: money.Nanos(task), VelocitySpent: money.Nanos(vel),
 		AccountDailySpent: money.Nanos(aDaily), AccountMonthlySpent: money.Nanos(aMonth)}
-	if err := json.Unmarshal(sj, &snap.Scope); err != nil {
-		return policy.Snapshot{}, fmt.Errorf("agent %s: bad scope: %w", agentID, err)
+	if snap.Scope, err = s.decodeScope(agentID, sj); err != nil {
+		return policy.Snapshot{}, err
 	}
 	if pj != nil {
 		if err := json.Unmarshal(pj, &snap.Account); err != nil {

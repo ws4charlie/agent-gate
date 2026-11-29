@@ -2,12 +2,15 @@ package consoleapi
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
 
 	"github.com/ws4charlie/agent-gate/internal/agents"
 	"github.com/ws4charlie/agent-gate/internal/money"
+	"github.com/ws4charlie/agent-gate/internal/policy"
+	"github.com/ws4charlie/agent-gate/internal/policy/policytest"
 )
 
 const goodAccountPolicy = `{"daily_budget":"10","monthly_budget":"0","task_budget":null,"velocity_per_minute":null,
@@ -117,5 +120,47 @@ func TestAccountPolicyRolesAndTenants(t *testing.T) {
 	_ = r.pool.QueryRow(context.Background(), `SELECT count(*) FROM account_policies WHERE account_id <> 'acme-a1'`).Scan(&n)
 	if n != 0 {
 		t.Fatalf("%d account policies written outside the caller's tenant", n)
+	}
+}
+
+// P5-fix1: the agent policy body goes onto the stored scope field by field.
+// It carries every field of policy.Scope but the schema marker; a field
+// added to policy.Scope later and not to the body stays as stored instead of
+// being wiped.
+func TestPolicyEditCoversTheScope(t *testing.T) {
+	var e policyEdit
+	if err := json.Unmarshal([]byte(goodPolicy), &e); err != nil {
+		t.Fatal(err)
+	}
+	carried := []string{"Models", "Tools", "Payees", "Assets", "DailyBudget", "MonthlyBudget", "TaskBudget", "VelocityPerMinute",
+		"ApprovalThreshold", "MaxPerPayment", "Secrets"}
+	got := policytest.CheckEdit(t, carried, e.apply)
+	if got.DailyBudget == nil || *got.DailyBudget != 25_500_000_000 || got.MonthlyBudget != nil || len(got.Assets) != 1 {
+		t.Fatalf("the body's fields: %+v", got)
+	}
+}
+
+// A PUT writes the scope in the current format, and a scope a pre-0017
+// writer left reads its 0 limits as no limit, with one warning.
+func TestAgentPolicySchemaMarker(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	tok := r.idp.token("acme", "operator")
+	if res := r.do(http.MethodPut, "/console/v1/policies/agents/acme-bot", tok, r.version("acme", "acme-bot"), goodPolicy); res.code != 200 {
+		t.Fatalf("%d %s", res.code, res.body)
+	}
+	if _, _, scope := r.agentRow("acme-bot"); scope["schema"] != float64(policy.ScopeSchema) {
+		t.Fatalf("stored scope %v", scope)
+	}
+	if _, err := r.pool.Exec(ctx, `UPDATE agents SET scope='{"models":["*"],"tools":["echo"],"payees":[],"daily_budget_nanos":0}' WHERE id='acme-two'`); err != nil {
+		t.Fatal(err)
+	}
+	res := r.do(http.MethodGet, "/console/v1/agents/acme-two", r.idp.token("acme", "viewer"), "", "")
+	a := decode[agentView](t, res.body)
+	if res.code != 200 || a.Scope.DailyBudget != nil {
+		t.Fatalf("legacy 0 read as a limit: %s", res.body)
+	}
+	if l := r.log.String(); !strings.Contains(l, "before migration 0017") || !strings.Contains(l, "acme-two") {
+		t.Fatalf("no warning:\n%s", l)
 	}
 }

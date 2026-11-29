@@ -2,8 +2,10 @@ package agents_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -136,11 +138,14 @@ func TestCreateAuthenticateAndStatus(t *testing.T) {
 	}
 }
 
-func TestSetScope(t *testing.T) {
+func TestEditScope(t *testing.T) {
 	r := newRig(t)
 	ctx := context.Background()
 	secret, a := r.agent("bot", policy.Scope{Models: []string{"m"}, DailyBudget: policy.Limit(5)})
-	got, err := r.st.SetScope(ctx, "bot", policy.Scope{Models: []string{"m", "n"}, Tools: []string{"t"}, DailyBudget: policy.Limit(9)})
+	got, err := r.st.EditScope(ctx, "bot", func(sc *policy.Scope) error {
+		sc.Models, sc.Tools, sc.DailyBudget = []string{"m", "n"}, []string{"t"}, policy.Limit(9)
+		return nil
+	})
 	if err != nil || got.ID != a.ID || *got.Scope.DailyBudget != 9 || len(got.Scope.Models) != 2 {
 		t.Fatalf("%+v %v", got, err)
 	}
@@ -151,14 +156,116 @@ func TestSetScope(t *testing.T) {
 	if au, _ := r.st.Authenticate(ctx, secret); *au.Scope.DailyBudget != 9 {
 		t.Fatalf("authenticate scope %+v", au.Scope)
 	}
-	if _, err := r.st.SetScope(ctx, "nobody", policy.Scope{}); err != agents.ErrNotFound {
+	noop := func(*policy.Scope) error { return nil }
+	if _, err := r.st.EditScope(ctx, "nobody", noop); err != agents.ErrNotFound {
 		t.Fatalf("missing agent: %v", err)
+	}
+	// An error from the edit changes nothing and comes back as it is.
+	boom := errors.New("boom")
+	if _, err := r.st.EditScope(ctx, "bot", func(sc *policy.Scope) error { sc.DailyBudget = nil; return boom }); err != boom {
+		t.Fatalf("edit error: %v", err)
+	}
+	if a, _ := r.st.Get(ctx, "bot"); a.Scope.DailyBudget == nil {
+		t.Fatal("a failed edit was written")
 	}
 	if _, err := r.st.Revoke(ctx, "bot"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.st.SetScope(ctx, "bot", policy.DefaultScope()); !errors.Is(err, agents.ErrBadState) {
+	if _, err := r.st.EditScope(ctx, "bot", noop); !errors.Is(err, agents.ErrBadState) {
 		t.Fatalf("a revoked agent's scope changed: %v", err)
+	}
+}
+
+// P5-fix1: an edit keeps every field it does not touch, the new caps
+// included, and writes the scope in the current format.
+func TestEditScopeKeepsWhatItDoesNotTouch(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	full := policy.Scope{Models: []string{"m"}, Tools: []string{"t"}, Payees: []string{"p"}, Assets: []string{"eip155:1/erc20:0x0000000000000000000000000000000000000001"},
+		DailyBudget: policy.Limit(1), MonthlyBudget: policy.Limit(2), TaskBudget: policy.Limit(3), VelocityPerMinute: policy.Limit(4),
+		ApprovalThreshold: policy.Limit(5), MaxPerPayment: policy.Limit(0), Secrets: policy.SecretsBlock}
+	_, a := r.agent("keeper", full)
+	if _, err := r.st.EditScope(ctx, a.ID, func(sc *policy.Scope) error { sc.Payees = []string{"q"}; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	var raw []byte
+	if err := r.pool.QueryRow(ctx, `SELECT scope FROM agents WHERE id=$1`, a.ID).Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	_ = json.Unmarshal(raw, &got)
+	full.Payees = []string{"q"}
+	full.Stamp()
+	want, _ := json.Marshal(full)
+	var wantM map[string]any
+	_ = json.Unmarshal(want, &wantM)
+	if fmt.Sprint(got) != fmt.Sprint(wantM) {
+		t.Fatalf("stored %v\nwant   %v", got, wantM)
+	}
+}
+
+// P5-fix1: the schema marker. A scope without it comes from a writer older
+// than migration 0017: its 0 limits are read as no limit, with one warning.
+// A marked scope's 0 is a real zero.
+func TestLegacyScopeZeroIsNoLimit(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	var logs strings.Builder
+	r.st.Log = slog.New(slog.NewTextHandler(&logs, nil))
+	_, old := r.agent("old-writer", policy.DefaultScope())
+	_, cur := r.agent("new-writer", policy.DefaultScope())
+	set := func(id, scope string) {
+		if _, err := r.pool.Exec(ctx, `UPDATE agents SET scope=$2 WHERE id=$1`, id, scope); err != nil {
+			t.Fatal(err)
+		}
+	}
+	set(old.ID, `{"models":["*"],"tools":["*"],"daily_budget_nanos":0,"approval_threshold_nanos":0,"task_budget_nanos":7}`)
+	set(cur.ID, `{"models":["*"],"tools":["*"],"daily_budget_nanos":0,"approval_threshold_nanos":0,"task_budget_nanos":7,"schema":17}`)
+	for i := 0; i < 3; i++ {
+		s, err := r.st.Snapshot(ctx, old.ID, "")
+		if err != nil || s.Scope.DailyBudget != nil || s.Scope.ApprovalThreshold != nil || *s.Scope.TaskBudget != 7 {
+			t.Fatalf("legacy scope: %+v %v", s.Scope, err)
+		}
+		if d := policy.Evaluate(policy.Request{AgentID: old.ID, Kind: policy.KindModel, Model: "x", Amount: 5}, s); d.Verdict != policy.Allow {
+			t.Fatalf("legacy 0 refused: %s", d.Rule)
+		}
+	}
+	if n := strings.Count(logs.String(), "level=WARN"); n != 1 || !strings.Contains(logs.String(), old.ID) ||
+		!strings.Contains(logs.String(), "daily_budget_nanos,approval_threshold_nanos") {
+		t.Fatalf("want one warning naming the agent and its limits, got %d:\n%s", n, logs.String())
+	}
+	s, err := r.st.Snapshot(ctx, cur.ID, "")
+	if err != nil || s.Scope.DailyBudget == nil || *s.Scope.DailyBudget != 0 {
+		t.Fatalf("marked scope: %+v %v", s.Scope, err)
+	}
+	if d := policy.Evaluate(policy.Request{AgentID: cur.ID, Kind: policy.KindModel, Model: "x", Amount: 5}, s); d.Rule != policy.RuleBudgetDaily {
+		t.Fatalf("marked 0 is not a real zero: %s", d.Rule)
+	}
+	if strings.Contains(logs.String(), cur.ID) {
+		t.Fatal("a marked scope was warned about")
+	}
+	// Saving the legacy scope again writes it in the current format.
+	if _, err := r.st.EditScope(ctx, old.ID, func(*policy.Scope) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	var schema int
+	_ = r.pool.QueryRow(ctx, `SELECT (scope->>'schema')::int FROM agents WHERE id=$1`, old.ID).Scan(&schema)
+	if schema != policy.ScopeSchema {
+		t.Fatalf("schema %d after a save", schema)
+	}
+}
+
+// Create writes the scope in the current format.
+func TestCreateStampsTheScope(t *testing.T) {
+	r := newRig(t)
+	_, a := r.agent("stamped", policy.Scope{DailyBudget: policy.Limit(0)})
+	var schema int
+	_ = r.pool.QueryRow(context.Background(), `SELECT (scope->>'schema')::int FROM agents WHERE id=$1`, a.ID).Scan(&schema)
+	if schema != policy.ScopeSchema {
+		t.Fatalf("schema %d", schema)
+	}
+	if s, _ := r.st.Snapshot(context.Background(), a.ID, ""); s.Scope.DailyBudget == nil || *s.Scope.DailyBudget != 0 {
+		t.Fatalf("created 0 is not a real zero: %+v", s.Scope)
 	}
 }
 

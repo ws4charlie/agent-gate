@@ -20,7 +20,7 @@ A limit that is not set means "no limit". A limit of 0 means nothing may be spen
 
 ## Limits for a whole account
 
-An account can have a policy of its own, with the same limits and lists. It applies to every agent of the account, on top of the agent's own policy, and the stricter of the two wins. The account's daily and monthly budgets count all of its agents together; its other limits cap each agent's own. An empty list on the account adds no restriction. Set it with the console API (`PUT /console/v1/policies/accounts/{id}`). An agent can't approve its own requests or switch off its limits, because that takes direct database access, which it never has.
+An account can have a policy of its own, with the same limits and lists. It applies to every agent of the account, on top of the agent's own policy, and the stricter of the two wins. The account's daily and monthly budgets count all of its agents together. Its other limits apply to each agent separately: an account velocity of $5 a minute lets every agent spend $5 a minute, it is not $5 for the account as a whole; the same holds for the task budget, the per-payment maximum and the approval threshold. An empty list on the account adds no restriction. Set it with the console API (`PUT /console/v1/policies/accounts/{id}`). An agent can't approve its own requests or switch off its limits, because that takes direct database access, which it never has.
 
 ## Rules run in order
 
@@ -40,6 +40,13 @@ The first rule that fails gives the answer. The agent is told which rule stopped
 | 10 | approval threshold | `approval_threshold` | 202, waits for a person |
 
 "May not at all" comes before "not right now", the narrower window before the wider one, and a person is asked only about a request that would otherwise go through. The asset check uses the asset the paid tool names in its 402 and runs before anything is signed; a tool that names no usable asset is refused.
+
+## Upgrading to the real zero (migration 0017)
+
+Run the migration, then stop every old binary (gateway, CLI, old console) before anyone writes a policy. During the deploy two things can happen:
+
+- An old binary writes a scope with a limit of 0, which to it means "no limit". New binaries see that this scope carries no format marker, read its 0 as "no limit", and log a warning naming the agent. Saving the agent's policy again with a new binary fixes it.
+- An old gateway reads a real 0 that a new binary wrote as "no limit". So don't set any limit to 0 until the old gateways are gone.
 
 ## When a person must approve
 
@@ -66,6 +73,6 @@ The rules also exist as [Cedar](https://www.cedarpolicy.com) policies kept in gi
 
 ## Where the limits are soft
 
-- **Account velocity and task limits are per agent.** An account's per-minute and per-task limits cap each agent's own counter; only the account's daily and monthly budgets add up all its agents.
+- **Account velocity and task limits apply to each agent separately.** An account's per-minute and per-task limits cap each agent's own counter; only the account's daily and monthly budgets add up all its agents. This is a decision, not an oversight.
 - **Task budgets rely on the client.** The client names the task, so a hostile agent can invent a new one for each call.
 - **Budget checks use an estimate.** If our price table is out of date or a request is very large, one call can occasionally land over budget. The account balance is the real ceiling.

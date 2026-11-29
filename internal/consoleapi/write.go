@@ -35,7 +35,9 @@ type agentState struct {
 
 // version is a strong ETag of the state: the same state always gives the same
 // version, any change a new one. Read and write paths both use it.
+// The schema marker is not part of it: stamping a scope is not a change.
 func (a agentState) version() string {
+	a.Scope.Schema = 0
 	b, _ := json.Marshal(a)
 	h := sha256.Sum256(b)
 	return `"` + hex.EncodeToString(h[:8]) + `"`
@@ -75,7 +77,7 @@ func (s *Server) writeAgent(w http.ResponseWriter, r *http.Request, p Principal,
 		if err != nil {
 			return err
 		}
-		if err := json.Unmarshal(scope, &cur.Scope); err != nil {
+		if cur.Scope, err = s.decodeScope(id, scope); err != nil {
 			return err
 		}
 		if match != "*" && match != cur.version() {
@@ -90,6 +92,7 @@ func (s *Server) writeAgent(w http.ResponseWriter, r *http.Request, p Principal,
 		}
 		changed := next.version() != cur.version()
 		if changed {
+			next.Scope.Stamp()
 			sj, err := json.Marshal(next.Scope)
 			if err != nil {
 				return err
@@ -183,6 +186,20 @@ func (s *Server) inWriteTx(ctx context.Context, fn func(tx pgx.Tx) error) error 
 	return tx.Commit(ctx)
 }
 
+// decodeScope reads a stored scope (policy.DecodeScope) and logs one warning
+// when a writer from before migration 0017 wrote it.
+func (s *Server) decodeScope(agentID string, b []byte) (policy.Scope, error) {
+	sc, legacy, err := policy.DecodeScope(b)
+	if err != nil {
+		return policy.Scope{}, err
+	}
+	if len(legacy) > 0 {
+		s.cfg.Log.Warn("agent scope written by a writer from before migration 0017: its 0 limits are read as no limit; save the policy again to fix it",
+			"agent_id", agentID, "limits", strings.Join(legacy, ","))
+	}
+	return sc, nil
+}
+
 // logRefusedWrite records a write that was not made: one line at Info with
 // who, which action on which agent, and why (never the body). The audit
 // table holds committed changes only; refused attempts are here.
@@ -228,14 +245,13 @@ func (s *Server) handleSetAgentPolicy(w http.ResponseWriter, r *http.Request, p 
 		s.refusedBody(w, p, "set_policy", r.PathValue("id"), err)
 		return
 	}
-	sc, err := e.scope()
-	if err != nil {
+	if _, err := e.read(); err != nil { // refuse a bad body before any transaction
 		s.refusedBody(w, p, "set_policy", r.PathValue("id"), err)
 		return
 	}
+	// The body's fields go onto the stored scope; a field it does not carry stays.
 	s.writeAgent(w, r, p, "set_policy", r.PathValue("id"), false, func(cur agentState) (agentState, error) {
-		cur.Scope = sc
-		return cur, nil
+		return cur, e.apply(&cur.Scope)
 	})
 }
 

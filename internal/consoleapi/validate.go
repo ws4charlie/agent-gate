@@ -233,7 +233,23 @@ type policyEdit struct {
 	Secrets json.RawMessage `json:"secrets"`
 }
 
-func (e policyEdit) scope() (policy.Scope, error) {
+// apply writes the fields this body carries onto the stored scope, after
+// every one of them is valid; a field of policy.Scope that the body does not
+// carry stays as stored (TestPolicyEditCoversTheScope keeps that list empty
+// today). Nothing is changed when a field is invalid.
+func (e policyEdit) apply(cur *policy.Scope) error {
+	sc, err := e.read()
+	if err != nil {
+		return err
+	}
+	cur.DailyBudget, cur.MonthlyBudget, cur.TaskBudget = sc.DailyBudget, sc.MonthlyBudget, sc.TaskBudget
+	cur.VelocityPerMinute, cur.ApprovalThreshold, cur.MaxPerPayment = sc.VelocityPerMinute, sc.ApprovalThreshold, sc.MaxPerPayment
+	cur.Models, cur.Tools, cur.Payees, cur.Assets, cur.Secrets = sc.Models, sc.Tools, sc.Payees, sc.Assets, sc.Secrets
+	return nil
+}
+
+// read validates the body into the fields it carries.
+func (e policyEdit) read() (policy.Scope, error) {
 	var sc policy.Scope
 	l, err := e.limitFields.read()
 	if err != nil {

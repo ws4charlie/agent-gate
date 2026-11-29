@@ -176,10 +176,12 @@ func serve(ctx context.Context, args []string, stdout io.Writer) error {
 	defer shutdown(context.Background())
 
 	led := ledger.New(pool)
+	agentStore := agents.NewStore(pool)
+	agentStore.Log = log
 	srv := &server.Server{Pool: pool, Ledger: led, Audit: audit.NewStore(pool), Providers: pc, Prices: prices,
 		Keys: config.ProviderKey, Tracer: tracer, Log: log, MaxHold: cfg.MaxHoldNanos,
 		DefaultMaxTokens: cfg.DefaultMaxTokens, StoreBodies: *storeBodies,
-		Agents: agents.NewStore(pool), Approvals: &approval.Queue{Store: approval.NewStore(pool), Ledger: led}}
+		Agents: agentStore, Approvals: &approval.Queue{Store: approval.NewStore(pool), Ledger: led}}
 
 	if *registryEnforce {
 		srv.RegistryEnforce = true

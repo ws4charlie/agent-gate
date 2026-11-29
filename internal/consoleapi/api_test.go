@@ -118,7 +118,7 @@ func seed(t *testing.T, pool *pgxpool.Pool) {
 	// scope is an agent's scope as stored since migration 0017: no daily
 	// budget (daily 0 here) is an absent field.
 	scope := func(daily int64) string {
-		m := map[string]any{"models": []string{"*"}, "tools": []string{"echo"}, "payees": []string{}, "approval_threshold_nanos": 100000000}
+		m := map[string]any{"models": []string{"*"}, "tools": []string{"echo"}, "payees": []string{}, "approval_threshold_nanos": 100000000, "schema": 17}
 		if daily != 0 {
 			m["daily_budget_nanos"] = daily
 		}

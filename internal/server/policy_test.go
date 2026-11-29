@@ -30,6 +30,7 @@ func (e *env) setScope(f func(*policy.Scope)) {
 	e.t.Helper()
 	sc := policy.DefaultScope()
 	f(&sc)
+	sc.Stamp() // written as the current writers write it: a 0 is a real zero
 	b, _ := json.Marshal(sc)
 	if _, err := e.pool.Exec(context.Background(), `UPDATE agents SET scope=$1 WHERE account_id=$2`, b, e.acct); err != nil {
 		e.t.Fatal(err)

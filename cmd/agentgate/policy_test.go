@@ -317,3 +317,31 @@ func TestAgentKeyExpiryAndRotateCLI(t *testing.T) {
 
 // isLimit reports whether l is set to n.
 func isLimit(l *money.Nanos, n money.Nanos) bool { return l != nil && *l == n }
+
+// P5 and P5-fix1: the CLI writes scopes in the current format, so a 0 it
+// writes is a real zero, and none (or a flag left out) is no limit.
+func TestAgentCreateRealZeroAndMarker(t *testing.T) {
+	c := newCLI(t)
+	ctx := context.Background()
+	out, err := c.run("agent", "create", "--account", c.acct, "--name", "zero", "--models", "*", "--daily", "0", "--monthly", "none",
+		"--max-per-payment", "0.5", "--assets", "eip155:31337:0x5FbDB2315678afecb367f032d93F642f64180aa3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := c.st.Authenticate(ctx, strings.TrimSpace(out))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := a.Scope
+	if !isLimit(sc.DailyBudget, 0) || sc.MonthlyBudget != nil || sc.TaskBudget != nil || !isLimit(sc.MaxPerPayment, 500_000_000) ||
+		len(sc.Assets) != 1 || sc.Assets[0] != "eip155:31337/erc20:0x5fbdb2315678afecb367f032d93f642f64180aa3" || sc.Schema != policy.ScopeSchema {
+		t.Fatalf("scope %+v", sc)
+	}
+	snap, _ := c.st.Snapshot(ctx, a.ID, "")
+	if d := policy.Evaluate(policy.Request{AgentID: a.ID, Kind: policy.KindModel, Model: "x", Amount: 1}, snap); d.Rule != policy.RuleBudgetDaily {
+		t.Fatalf("--daily 0 did not stop spend: %s", d.Rule)
+	}
+	if _, err := c.run("agent", "create", "--account", c.acct, "--name", "bad-asset", "--assets", "usdc"); err == nil {
+		t.Fatal("a bad asset was accepted")
+	}
+}

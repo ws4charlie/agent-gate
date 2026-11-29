@@ -451,7 +451,7 @@ components:
       type: object
       description: >-
         An account's policy. Its daily and monthly budgets count every agent of the account together. Its other limits
-        cap each agent's own (the stricter of the two applies). A non-empty list must also match; an empty list adds no restriction.
+        cap each agent's own (the stricter of the two applies) and apply to each agent separately. A non-empty list must also match; an empty list adds no restriction.
       required: [account_id, account_name, models, tools, payees, assets, daily_budget, monthly_budget, task_budget, velocity_per_minute,
         approval_threshold, max_per_payment, spend_today, spend_this_month, version]
       properties:
@@ -461,12 +461,12 @@ components:
         tools: {type: array, items: {type: string}}
         payees: {type: array, items: {type: string}}
         assets: {type: array, items: {type: string}}
-        daily_budget: {$ref: "#/components/schemas/LimitValue"}
-        monthly_budget: {$ref: "#/components/schemas/LimitValue"}
-        task_budget: {$ref: "#/components/schemas/LimitValue"}
-        velocity_per_minute: {$ref: "#/components/schemas/LimitValue"}
-        approval_threshold: {$ref: "#/components/schemas/LimitValue"}
-        max_per_payment: {$ref: "#/components/schemas/LimitValue"}
+        daily_budget: {$ref: "#/components/schemas/LimitValue", description: All of the account's agents together, per UTC day.}
+        monthly_budget: {$ref: "#/components/schemas/LimitValue", description: All of the account's agents together, per UTC calendar month.}
+        task_budget: {$ref: "#/components/schemas/LimitValue", description: Applies to each agent separately (caps each agent's own task budget).}
+        velocity_per_minute: {$ref: "#/components/schemas/LimitValue", description: Applies to each agent separately; not pooled across the account.}
+        approval_threshold: {$ref: "#/components/schemas/LimitValue", description: Applies to each agent separately.}
+        max_per_payment: {$ref: "#/components/schemas/LimitValue", description: Applies to each agent separately.}
         spend_today: {$ref: "#/components/schemas/USD"}
         spend_this_month: {$ref: "#/components/schemas/USD"}
         version: {type: string, description: "The account policy's version; If-Match for PUT."}
@@ -545,10 +545,10 @@ components:
       description: An account's whole policy; every field is required. Unknown fields are refused. Empty lists add no restriction.
       required: [daily_budget, monthly_budget, task_budget, velocity_per_minute, approval_threshold, max_per_payment, models, tools, payees, assets]
       properties:
-        daily_budget: {$ref: "#/components/schemas/Limit"}
-        monthly_budget: {$ref: "#/components/schemas/Limit"}
-        task_budget: {$ref: "#/components/schemas/Limit"}
-        velocity_per_minute: {$ref: "#/components/schemas/Limit"}
+        daily_budget: {$ref: "#/components/schemas/Limit", description: All of the account's agents together.}
+        monthly_budget: {$ref: "#/components/schemas/Limit", description: All of the account's agents together.}
+        task_budget: {$ref: "#/components/schemas/Limit", description: Applies to each agent separately.}
+        velocity_per_minute: {$ref: "#/components/schemas/Limit", description: Applies to each agent separately; not pooled across the account.}
         approval_threshold: {$ref: "#/components/schemas/Limit"}
         max_per_payment: {$ref: "#/components/schemas/Limit"}
         models: {type: array, maxItems: 64, items: {type: string, maxLength: 128}}

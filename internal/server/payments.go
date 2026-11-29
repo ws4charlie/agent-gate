@@ -232,6 +232,8 @@ func (c *call) payChallenge(t payTarget) {
 	}
 	// The fingerprint pins what a human approves: the tool, the payee, the
 	// amount and network the tool asked for, the task and the tool input.
+	// The asset is not in it on purpose: an approval lifts only the threshold,
+	// so the asset allowlist is still checked on the approved replay.
 	fp := approval.Fingerprint("payment", in.Tool, strings.ToLower(req.PayTo), itoa(int64(amount)), req.Network, task, bodyHash(input))
 	approved, approvalID, stop := c.checkApproval(idem, fp)
 	if stop {
