@@ -56,5 +56,5 @@ USDC 还支持用签名付款。钱包不亲自转账，而是签一张“付给
 - 目前只能在测试网运行，钱包会拒绝主网。
 - Agent 的余额是账本里的数字，钱包里的 USDC 才是钱本身，一笔付款两边都要够。
 - 所有 Agent 共用一个钱包：预算分开，资金不分开。
-- 本地 anvil 节点是一条私有链，有自己的 chain id 31337，所以在它上面签的东西在 Base Sepolia（84532）上无效。QuorumVault 迁移它的 anvil 通道期间，84532 的 anvil 仍然接受。网关和付费工具启动时从节点读取 chain id，其他 id 一律拒绝。
+- anvil 的 chain id 是 31337，Base Sepolia 是 84532，所以在本地 anvil 节点上签的东西在 Base Sepolia 上无效。网关和付费工具启动时从节点读取 chain id，其他 id 的 anvil 一律拒绝；请用 `anvil --chain-id 31337` 启动。
 - 在本地 anvil 链上，付费工具会自己部署一个 mock USDC，除非 `--token`（`AG_PAIDTOOL_TOKEN`）指定链上已有的代币；网关按工具要求的代币付款。

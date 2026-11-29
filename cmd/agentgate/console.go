@@ -26,6 +26,10 @@ var usdcOn = map[string]string{
 	"base":         "0x833589fCD6eDb6E08f4c7C32D4c71b54bdA02913",
 }
 
+// walletUSDC is the wallet tile's USDC contract: --usdc if set, else Circle's
+// on the payments network, else none.
+func walletUSDC(flag, network string) string { return cmp.Or(flag, usdcOn[network]) }
+
 // explorerOn is the block explorer per payments network, for links on the page.
 var explorerOn = map[string]string{
 	"base-sepolia": "https://sepolia.basescan.org",
@@ -43,7 +47,7 @@ func consoleCmd(ctx context.Context, args []string, stdout io.Writer) error {
 	runners := c.fs.String("runners", os.Getenv("AG_CONSOLE_RUNNERS"), "the program that runs each agent's tasks, as agent=path pairs separated by commas; empty: tasks cannot run")
 	paymentsPath := c.fs.String("payments", os.Getenv("AG_PAYMENTS"), "the gateway's payments file: the wallet's network")
 	walletAddr := c.fs.String("wallet-address", os.Getenv("AG_WALLET_ADDRESS"), "show this wallet's USDC balance (address only; no key is read)")
-	usdc := c.fs.String("usdc", "", "USDC contract for the wallet tile (default: Circle's, from the payments network)")
+	usdc := c.fs.String("usdc", "", "USDC contract for the wallet tile (default: Circle's, from the payments network; none on anvil or without --payments)")
 	tailnetListen := c.fs.String("tailnet-listen", os.Getenv("AG_CONSOLE_TAILNET_LISTEN"), "also serve over HTTPS on this machine's Tailscale address, e.g. 100.101.102.103:443; empty: this machine only")
 	tailnetHost := c.fs.String("tailnet-host", os.Getenv("AG_CONSOLE_TAILNET_HOST"), "this machine's name on the tailnet, e.g. agentgate.tail1234.ts.net")
 	tailnetCert := c.fs.String("tailnet-cert", os.Getenv("AG_CONSOLE_TAILNET_CERT"), "certificate file from `tailscale cert`")
@@ -95,12 +99,12 @@ func consoleCmd(ctx context.Context, args []string, stdout io.Writer) error {
 		if err != nil {
 			return err
 		}
-		cfg.USDC = cmp.Or(cfg.USDC, usdcOn[f.Network])
+		cfg.USDC = walletUSDC(cfg.USDC, f.Network)
 		cfg.Explorer = explorerOn[f.Network]
 	}
-	if cfg.USDC == "" {
-		cfg.USDC = usdcOn["base-sepolia"]
-	}
+	// No payments file, or a network without a known Circle USDC (anvil, sim):
+	// USDC stays empty unless --usdc names one, and the tile says so rather
+	// than read Base Sepolia's address on another chain.
 
 	srv, err := console.New(cfg, pool)
 	if err != nil {

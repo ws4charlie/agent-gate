@@ -19,14 +19,13 @@ import (
 )
 
 // Network name for a local anvil node: a private chain, started with
-// --chain-id 31337 (AnvilChainID). 84532 is still accepted while QuorumVault
-// moves its anvil lane over. Whichever id the node reports is the one used
-// everywhere: the 402's network, the EIP-712 domain, the Gate credential.
+// --chain-id 31337 (AnvilChainID) and no other id, so nothing signed on it is
+// valid on Base Sepolia (84532). That id is the one used everywhere: the 402's
+// network, the EIP-712 domain, the Gate credential.
 const NetworkAnvil = "anvil"
 
-// AnvilChainIDs are the chain ids an anvil node may report, in the order
-// error messages name them.
-var AnvilChainIDs = []uint64{AnvilChainID, BaseSepoliaChainID}
+// AnvilChainIDs are the chain ids an anvil node may report: only its own.
+var AnvilChainIDs = []uint64{AnvilChainID}
 
 // CheckAnvilChainID refuses any chain id an anvil node may not have.
 func CheckAnvilChainID(id uint64) error {
@@ -35,7 +34,7 @@ func CheckAnvilChainID(id uint64) error {
 			return nil
 		}
 	}
-	return fmt.Errorf("anvil: node has chain id %d, want %d or %d (start it with --chain-id %d)", id, AnvilChainID, BaseSepoliaChainID, AnvilChainID)
+	return fmt.Errorf("anvil: node has chain id %d, want %d (start anvil with --chain-id %d)", id, AnvilChainID, AnvilChainID)
 }
 
 // DefaultAnvilURL is where `anvil` listens unless told otherwise.
@@ -49,11 +48,11 @@ type Node struct {
 	RPC     *rpc.Client
 	Client  *ethclient.Client
 	URL     string
-	ChainID uint64 // what the node reported at dial: one of AnvilChainIDs
+	ChainID uint64 // what the node reported at dial: always AnvilChainID
 }
 
 // DialAnvil connects and checks, before returning anything usable:
-// web3_clientVersion names anvil, and eth_chainId is one of AnvilChainIDs.
+// web3_clientVersion names anvil, and eth_chainId is 31337 (AnvilChainID).
 func DialAnvil(ctx context.Context, url string) (*Node, error) {
 	rc, err := rpc.DialContext(ctx, url)
 	if err != nil {
@@ -75,7 +74,7 @@ func DialAnvil(ctx context.Context, url string) (*Node, error) {
 	}
 	if !id.ToInt().IsUint64() {
 		rc.Close()
-		return nil, fmt.Errorf("anvil: node has chain id %s, want %d or %d", id.ToInt(), AnvilChainID, BaseSepoliaChainID)
+		return nil, fmt.Errorf("anvil: node has chain id %s, want %d (start anvil with --chain-id %d)", id.ToInt(), AnvilChainID, AnvilChainID)
 	}
 	if err := CheckAnvilChainID(id.ToInt().Uint64()); err != nil {
 		rc.Close()

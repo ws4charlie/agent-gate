@@ -15,7 +15,8 @@ import (
 )
 
 // The chain each network signs on. anvil takes the id its node reports, and
-// only 31337 or 84532; base-sepolia is 84532 and nothing else; sim is 1337.
+// only 31337 (84532 is Base Sepolia's and refused); base-sepolia is 84532 and
+// nothing else; sim is 1337.
 func TestChainIDFor(t *testing.T) {
 	for _, c := range []struct {
 		network  string
@@ -23,7 +24,7 @@ func TestChainIDFor(t *testing.T) {
 		want     uint64 // 0: refused
 	}{
 		{"anvil", 31337, 31337},
-		{"anvil", 84532, 84532},
+		{"anvil", 84532, 0}, // Base Sepolia's id: never on a local node
 		{"anvil", 1, 0},
 		{"anvil", 1337, 0},
 		{"anvil", 8453, 0},
@@ -41,8 +42,8 @@ func TestChainIDFor(t *testing.T) {
 		if c.want == 0 {
 			if err == nil {
 				t.Errorf("%s at %d: accepted as %d", c.network, c.reported, got)
-			} else if c.network == "anvil" && (!strings.Contains(err.Error(), "31337") || !strings.Contains(err.Error(), "84532")) {
-				t.Errorf("%s at %d: %v does not name both allowed ids", c.network, c.reported, err)
+			} else if c.network == "anvil" && !strings.Contains(err.Error(), "--chain-id 31337") {
+				t.Errorf("%s at %d: %v does not say to start anvil with --chain-id 31337", c.network, c.reported, err)
 			}
 			continue
 		}
@@ -90,9 +91,9 @@ func fakeRPCSeq(t *testing.T, client string, ids ...uint64) string {
 	return s.URL
 }
 
-// Start-up reads the chain id from the node: anvil at 31337 or 84532 signs
-// on that id; any other anvil, or a node that is not anvil, is refused before
-// a signer exists. base-sepolia's RPC must report 84532, as before.
+// Start-up reads the chain id from the node: anvil at 31337 signs on that id;
+// an anvil at any other id (84532 included), or a node that is not anvil, is
+// refused before a signer exists. base-sepolia's RPC must report 84532.
 func TestStartupChainIDFromNode(t *testing.T) {
 	ctx := context.Background()
 	for _, id := range []uint64{31337, 84532, 1, 1337, 8453, 11155111} {
@@ -101,7 +102,7 @@ func TestStartupChainIDFromNode(t *testing.T) {
 		if err == nil {
 			_, err = chainIDFor("anvil", reported)
 		}
-		if ok := id == 31337 || id == 84532; ok != (err == nil) || (ok && reported != id) {
+		if ok := id == 31337; ok != (err == nil) || (ok && reported != id) {
 			t.Errorf("anvil at %d: reported %d, %v", id, reported, err)
 		}
 	}
@@ -122,21 +123,20 @@ func TestStartupChainIDFromNode(t *testing.T) {
 }
 
 // The signer and the reconciler's chain reader each ask the node; the gateway
-// starts only when both got the same chain id.
+// starts only on anvil at 31337, and only when both got that id. A node that
+// moves to 84532 between the two dials is refused by the reader's guard.
 func TestStartPaymentsOneChain(t *testing.T) {
 	vaultSignerEnv(t)
 	ctx := context.Background()
-	for _, ids := range [][]uint64{{31337, 31337}, {84532, 84532}} {
-		t.Setenv("AG_RPC_URL", fakeRPCSeq(t, "anvil/v1.0.0", ids...))
-		pay, pl, err := startPayments(ctx, PaymentsFile{Network: "anvil"})
-		if err != nil || pl == nil || pay.Wallet.Network() != "eip155:"+strconv.FormatUint(ids[0], 10) {
-			t.Fatalf("anvil at %d: %v", ids[0], err)
-		}
+	t.Setenv("AG_RPC_URL", fakeRPCSeq(t, "anvil/v1.0.0", 31337, 31337))
+	pay, pl, err := startPayments(ctx, PaymentsFile{Network: "anvil"})
+	if err != nil || pl == nil || pay.Wallet.Network() != "eip155:31337" {
+		t.Fatalf("anvil at 31337: %v", err)
 	}
-	for _, ids := range [][]uint64{{31337, 84532}, {84532, 31337}} {
+	for _, ids := range [][]uint64{{84532, 84532}, {31337, 84532}, {84532, 31337}} {
 		t.Setenv("AG_RPC_URL", fakeRPCSeq(t, "anvil/v1.0.0", ids...))
-		if _, _, err := startPayments(ctx, PaymentsFile{Network: "anvil"}); err == nil || !strings.Contains(err.Error(), "refusing to start") {
-			t.Fatalf("signer at %d, reader at %d: %v", ids[0], ids[1], err)
+		if _, _, err := startPayments(ctx, PaymentsFile{Network: "anvil"}); err == nil || !strings.Contains(err.Error(), "--chain-id 31337") {
+			t.Fatalf("signer dial at %d, reader dial at %d: %v", ids[0], ids[1], err)
 		}
 	}
 }

@@ -104,8 +104,7 @@ type VaultSigner struct {
 }
 
 // NewVaultSigner checks the configuration. It signs only on Base Sepolia
-// (84532), a local anvil node (31337, or 84532 while QuorumVault moves its
-// anvil lane), or the simulated chain in tests (1337). The signer is bound to
+// (84532), a local anvil node (31337), or the simulated chain in tests (1337). The signer is bound to
 // that one chain: a request or credential naming another is refused
 // (checkAllowed compares the request's network with Network()).
 func NewVaultSigner(cfg VaultConfig) (*VaultSigner, error) {

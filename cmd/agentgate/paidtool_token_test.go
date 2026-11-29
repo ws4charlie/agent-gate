@@ -38,7 +38,7 @@ func TestPaidtoolTokenFlagRefusals(t *testing.T) {
 	}
 }
 
-// localAnvil returns $AG_ANVIL_URL (a loopback node, chain id 31337 or 84532) or skips,
+// localAnvil returns $AG_ANVIL_URL (a loopback node, chain id 31337) or skips,
 // as the e2e chain tests do; AG_REQUIRE_ANVIL=1 turns the skip into a failure.
 func localAnvil(t *testing.T) string {
 	t.Helper()
@@ -47,7 +47,7 @@ func localAnvil(t *testing.T) string {
 		if os.Getenv("AG_REQUIRE_ANVIL") == "1" {
 			t.Fatal("AG_REQUIRE_ANVIL=1 but AG_ANVIL_URL is not set")
 		}
-		t.Skip("AG_ANVIL_URL not set: start `anvil --chain-id 31337` (84532 is still accepted) and set it to run this test")
+		t.Skip("AG_ANVIL_URL not set: start `anvil --chain-id 31337` and set it to run this test")
 	}
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "http" {
