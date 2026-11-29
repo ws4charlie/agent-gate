@@ -1,0 +1,151 @@
+{{- if .Values.consoleApi.enabled }}
+{{- $c := .Values.consoleApi -}}
+{{- if not $c.issuer }}{{ fail "consoleApi.issuer is required with consoleApi.enabled" }}{{ end }}
+{{- if not $c.audience }}{{ fail "consoleApi.audience is required with consoleApi.enabled" }}{{ end }}
+{{- if not $c.tenants }}{{ fail "consoleApi.tenants is required with consoleApi.enabled: map each tenant id to its Gate account ids" }}{{ end }}
+{{- range $id, $accts := $c.tenants }}
+{{- if not $accts }}{{ fail (printf "consoleApi.tenants.%s has no account" $id) }}{{ end }}
+{{- end }}
+{{- range $c.origins }}
+{{- if or (eq . "*") (hasSuffix "/" .) (not (or (hasPrefix "https://" .) (eq . "http://localhost") (hasPrefix "http://localhost:" .))) }}
+{{- fail (printf "consoleApi.origins: %q must be an exact https origin such as https://console.example.com" .) }}
+{{- end }}
+{{- end }}
+{{- $vault := include "agentgate.vault" . }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "agentgate.fullname" . }}-console-api
+  labels:
+    {{- include "agentgate.labels" . | nindent 4 }}
+    app.kubernetes.io/component: console-api
+data:
+  tenants.json: {{ toJson $c.tenants | quote }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "agentgate.fullname" . }}-console-api
+  labels:
+    {{- include "agentgate.labels" . | nindent 4 }}
+    app.kubernetes.io/component: console-api
+spec:
+  replicas: {{ $c.replicas }}
+  selector:
+    matchLabels:
+      {{- include "agentgate.selector" (dict "ctx" . "component" "console-api") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "agentgate.labels" . | nindent 8 }}
+        app.kubernetes.io/component: console-api
+      annotations:
+        checksum/tenants: {{ toJson $c.tenants | sha256sum }}
+        {{- with $c.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "agentgate.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: console-api
+          image: {{ include "agentgate.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: [console-api]
+          ports:
+            - {name: http, containerPort: {{ $c.port }}}
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef: {name: {{ .Values.database.existingSecret | quote }}, key: {{ .Values.database.key | quote }}}
+            - {name: AG_CONSOLE_API_LISTEN, value: "0.0.0.0:{{ $c.port }}"}
+            - {name: AG_LOG_FORMAT, value: {{ .Values.gateway.logFormat | quote }}}
+            - {name: AG_CONSOLE_API_ISSUER, value: {{ $c.issuer | quote }}}
+            - {name: AG_CONSOLE_API_AUDIENCE, value: {{ $c.audience | quote }}}
+            - {name: AG_CONSOLE_API_ROLE_CLAIM, value: {{ $c.roleClaim | quote }}}
+            - {name: AG_CONSOLE_API_TENANT_CLAIM, value: {{ $c.tenantClaim | quote }}}
+            - {name: AG_CONSOLE_API_TENANTS, value: /etc/agentgate/console-api/tenants.json}
+            - {name: AG_CONSOLE_API_ORIGINS, value: {{ join "," $c.origins | quote }}}
+            {{- with $c.jwksHosts }}
+            - {name: AG_CONSOLE_API_JWKS_HOSTS, value: {{ join "," . | quote }}}
+            {{- end }}
+            {{- with $c.lowBalanceUSD }}
+            - {name: AG_CONSOLE_API_LOW_BALANCE_USD, value: {{ . | quote }}}
+            {{- end }}
+            {{- if $vault }}
+            # Only whether Gate signs through QuorumVault, and its client
+            # certificate's expiry: the certificate alone is mounted, no key.
+            - {name: AG_VAULT_URL, value: {{ .Values.vault.url | quote }}}
+            - {name: AG_VAULT_CERT, value: /etc/agentgate/vault/{{ .Values.vault.keys.cert }}}
+            {{- end }}
+            {{- with $c.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          startupProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 2
+            failureThreshold: 30
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 5
+            timeoutSeconds: 3
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          resources:
+            {{- toYaml $c.resources | nindent 12 }}
+          volumeMounts:
+            - {name: tenants, mountPath: /etc/agentgate/console-api, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+            {{- if $vault }}
+            - {name: vault-cert, mountPath: /etc/agentgate/vault, readOnly: true}
+            {{- end }}
+      volumes:
+        - name: tenants
+          configMap: {name: {{ include "agentgate.fullname" . }}-console-api}
+        - name: tmp
+          emptyDir: {sizeLimit: 16Mi}
+        {{- if $vault }}
+        - name: vault-cert
+          secret:
+            secretName: {{ .Values.vault.existingSecret | quote }}
+            items:
+              - {key: {{ .Values.vault.keys.cert | quote }}, path: {{ .Values.vault.keys.cert | quote }}}
+        {{- end }}
+      {{- with $c.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $c.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $c.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "agentgate.fullname" . }}-console-api
+  labels:
+    {{- include "agentgate.labels" . | nindent 4 }}
+    app.kubernetes.io/component: console-api
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "agentgate.selector" (dict "ctx" . "component" "console-api") | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ $c.port }}
+      targetPort: http
+{{- end }}

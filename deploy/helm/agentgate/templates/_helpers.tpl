@@ -118,10 +118,11 @@ On sim the gateway signs with a throw-away key; there is no other signer. */}}
 {{- $eg := .Values.networkPolicy.egress -}}
 {{- $groups := list "postgres" -}}
 {{- if include "agentgate.vault" $ -}}{{- $groups = append $groups "vault" -}}{{- $groups = append $groups "tokenProvider" -}}{{- end -}}
+{{- if .Values.consoleApi.enabled -}}{{- $groups = append $groups "identityProvider" -}}{{- end -}}
 {{- range $g := $groups -}}
 {{- $rules := index $eg $g -}}
 {{- if not $rules -}}
-{{- fail (printf "networkPolicy.egress.%s is required with networkPolicy.enabled (else the gateway cannot reach it)" $g) -}}
+{{- fail (printf "networkPolicy.egress.%s is required with networkPolicy.enabled (else the gateway or console API cannot reach it)" $g) -}}
 {{- end -}}
 {{- range $rules -}}
 {{- if not .ports -}}

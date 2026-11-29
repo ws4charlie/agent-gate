@@ -132,6 +132,35 @@ paidtool:
   affinity: {}
   podAnnotations: {}
 
+# The product console's read API (`agentgate console-api`): OIDC bearer
+# tokens, roles and tenants, read-only on the gateway's database. Off by default.
+consoleApi:
+  enabled: false
+  replicas: 1
+  port: 8090
+  issuer: ""                   # required when enabled: OIDC issuer URL (AG_CONSOLE_API_ISSUER)
+  audience: ""                 # required when enabled (AG_CONSOLE_API_AUDIENCE)
+  roleClaim: roles             # AG_CONSOLE_API_ROLE_CLAIM
+  tenantClaim: org             # AG_CONSOLE_API_TENANT_CLAIM
+  # required when enabled: tenant id -> Gate account ids it may see
+  tenants: {}                  # e.g. {acme: [6f1c2b3a-...]}
+  origins: []                  # console origins allowed by CORS, exact https origins
+  # Hosts besides the issuer's that its jwks_uri may name (AG_CONSOLE_API_JWKS_HOSTS);
+  # empty: the issuer's own host only. The IdP is always reached over https, no redirects.
+  jwksHosts: []
+  lowBalanceUSD: ""            # AG_CONSOLE_API_LOW_BALANCE_USD; empty: no alert
+  # Who may call it (with networkPolicy.enabled). Default: any pod in the release namespace.
+  ingressFrom:
+    - podSelector: {}
+  extraEnv: []
+  resources:
+    requests: {cpu: 20m, memory: 32Mi}
+    limits: {memory: 256Mi}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  podAnnotations: {}
+
 podSecurityContext:
   runAsNonRoot: true
   runAsUser: 65532
@@ -157,4 +186,5 @@ networkPolicy:
     vault: []                  # QuorumVault core (payments on a chain)
     tokenProvider: []          # the identity provider's token endpoint (payments on a chain)
     chainRpc: []               # gateway reconciler and paid tool
+    identityProvider: []       # console API: the OIDC issuer's discovery and JWKS (required with consoleApi.enabled)
     extra: []                  # anything else, e.g. model providers

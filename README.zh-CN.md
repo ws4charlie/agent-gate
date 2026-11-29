@@ -46,6 +46,7 @@ AgentGate 是一道架在 AI Agent 和所有花钱动作之间的闸门。模型
 | [支付](docs/zh/payments.md) | 用 USDC 给工具付款，信区块链，不信工具 |
 | [Run](docs/zh/runs.md) | 把一项工作的所有步骤串起来，方便查看或一起停止 |
 | [控制台](docs/zh/console.md) | 本地网页：看 Agent、改限额、跑任务 |
+| [Console API](docs/zh/console-api.md) | 产品控制台的只读接口：OIDC 登录、角色、只看本租户数据 |
 | [Python SDK](docs/zh/sdk.md) | 给脚本和 Agent 用的轻量客户端 |
 | [测试](docs/zh/testing.md) | 怎么做到不花钱也能测试 |
 

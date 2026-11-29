@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io/fs"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -79,7 +80,54 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) ([]string, error) {
 	return applied, nil
 }
 
+// noTxMarker, as a migration's first line, applies it outside a transaction,
+// one statement at a time (each ends with ";" at the end of a line): CREATE
+// INDEX CONCURRENTLY cannot run in one. Such a file must be safe to run again
+// from the start, since a failure part-way leaves earlier statements applied.
+const noTxMarker = "-- agentgate:no-transaction"
+
+// noTxStmt is the only kind of statement a no-transaction migration may
+// hold: dropping or concurrently building one index, both safe to rerun.
+var noTxStmt = regexp.MustCompile(`(?is)^\s*(DROP\s+INDEX\s+(CONCURRENTLY\s+)?IF\s+EXISTS\s|CREATE\s+(UNIQUE\s+)?INDEX\s+CONCURRENTLY\s)[^;]*;\s*$`)
+
+// noTxStatements says whether body is a no-transaction migration and, if so,
+// returns its statements. A marker line that is not exact (a CR, extra text)
+// is an error, so such a file never runs some other way by accident; so is
+// any statement that is not a rerunnable index statement.
+func noTxStatements(body string) ([]string, bool, error) {
+	first, _, _ := strings.Cut(body, "\n")
+	if !strings.Contains(first, "agentgate:no-transaction") {
+		return nil, false, nil
+	}
+	if first != noTxMarker || strings.Contains(body, "\r") {
+		return nil, true, fmt.Errorf("no-transaction marker: the first line must be exactly %q, with LF line ends (no CR)", noTxMarker)
+	}
+	stmts := splitStatements(body)
+	if len(stmts) == 0 {
+		return nil, true, fmt.Errorf("no-transaction migration has no statement")
+	}
+	for _, s := range stmts {
+		if !noTxStmt.MatchString(s) {
+			return nil, true, fmt.Errorf("no-transaction migration may hold only DROP INDEX [CONCURRENTLY] IF EXISTS and CREATE [UNIQUE] INDEX CONCURRENTLY statements, not: %s", strings.TrimSpace(s))
+		}
+	}
+	return stmts, true, nil
+}
+
 func applyOne(ctx context.Context, conn *pgxpool.Conn, version, body string) error {
+	stmts, noTx, err := noTxStatements(body)
+	if err != nil {
+		return err
+	}
+	if noTx {
+		for _, stmt := range stmts {
+			if _, err := conn.Exec(ctx, stmt, pgx.QueryExecModeSimpleProtocol); err != nil {
+				return err
+			}
+		}
+		_, err := conn.Exec(ctx, `INSERT INTO schema_migrations (version) VALUES ($1)`, version)
+		return err
+	}
 	tx, err := conn.Begin(ctx)
 	if err != nil {
 		return err
@@ -93,4 +141,27 @@ func applyOne(ctx context.Context, conn *pgxpool.Conn, version, body string) err
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// splitStatements cuts a no-transaction migration into its statements: lines
+// up to one ending in ";". Comment-only and blank lines are dropped.
+func splitStatements(body string) []string {
+	var out []string
+	var cur strings.Builder
+	for _, line := range strings.Split(body, "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" || strings.HasPrefix(t, "--") {
+			continue
+		}
+		cur.WriteString(line)
+		cur.WriteString("\n")
+		if strings.HasSuffix(t, ";") {
+			out = append(out, cur.String())
+			cur.Reset()
+		}
+	}
+	if strings.TrimSpace(cur.String()) != "" {
+		out = append(out, cur.String())
+	}
+	return out
 }
