@@ -761,7 +761,10 @@ func TestPaymentApprovalFlow(t *testing.T) {
 
 func TestPaymentApprovalDenyReleasesHold(t *testing.T) {
 	p := newPayEnv(t)
-	p.setScope(func(s *policy.Scope) { s.Payees = []string{p.payTo.Hex()}; s.ApprovalThreshold = policy.Limit(5_000_000) })
+	p.setScope(func(s *policy.Scope) {
+		s.Payees = []string{p.payTo.Hex()}
+		s.ApprovalThreshold = policy.Limit(5_000_000)
+	})
 	_, m, _ := p.pay("echo", "appr-2")
 	id := m["approval_id"].(string)
 	if _, err := p.srv.Approvals.Deny(context.Background(), id, "bob"); err != nil {

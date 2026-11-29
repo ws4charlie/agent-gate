@@ -178,7 +178,11 @@ func TestMCPOutOfScopeCallNeverReachesUpstream(t *testing.T) {
 // charges nothing, and no budget or velocity limit applies to it.
 func TestMCPFreeToolIsDecidedButNotCharged(t *testing.T) {
 	m := newMCPEnv(t, 10*usd, nil)
-	m.setScope(func(s *policy.Scope) { s.DailyBudget = policy.Limit(1); s.VelocityPerMinute = policy.Limit(1); s.ApprovalThreshold = policy.Limit(1) }) // would stop any priced call
+	m.setScope(func(s *policy.Scope) {
+		s.DailyBudget = policy.Limit(1)
+		s.VelocityPerMinute = policy.Limit(1)
+		s.ApprovalThreshold = policy.Limit(1)
+	}) // would stop any priced call
 	resp, b := m.call("echo", map[string]any{"text": "hi"}, nil)
 	if resp.StatusCode != 200 || !strings.Contains(string(b), `"hi"`) {
 		t.Fatalf("%d %s", resp.StatusCode, b)

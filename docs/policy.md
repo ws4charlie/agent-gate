@@ -4,22 +4,42 @@
 
 An API key with a budget treats an agent as a billing line. We treat it like a bank customer: it has an identity, it has limits, and someone can freeze the account.
 
-<p align="center"><img src="images/policy.png" width="60%" alt="Five checks in order. The first failure decides."></p>
+<p align="center"><img src="images/policy.png" width="60%" alt="Checks in order. The first failure decides."></p>
 
 ## What you control
 
-- which models and tools it may use, and who it may pay
-- how much it may spend in a day
+- which models and tools it may use, who it may pay, and which on-chain assets it may pay with
+- how much it may spend in a day, in a month and on one task
 - how fast it may spend, which catches an agent stuck in a loop
+- how large a single payment may be, on any rail
 - how large a single spend can be before a person must approve it
 
-Anything you don't list is refused. An agent can't approve its own requests or switch off its limits, because that takes direct database access, which it never has.
+Anything you don't list is refused, except assets: an empty asset list allows any asset, as before asset lists existed.
+
+A limit that is not set means "no limit". A limit of 0 means nothing may be spent: `--daily 0` stops all daily spend, and `--daily none` (or leaving the flag out) sets no limit. Until migration 0017, a stored 0 meant "no limit"; that migration removed every such 0, so no agent's behaviour changed. Days and months are calendar days and months in UTC.
+
+## Limits for a whole account
+
+An account can have a policy of its own, with the same limits and lists. It applies to every agent of the account, on top of the agent's own policy, and the stricter of the two wins. The account's daily and monthly budgets count all of its agents together; its other limits cap each agent's own. An empty list on the account adds no restriction. Set it with the console API (`PUT /console/v1/policies/accounts/{id}`). An agent can't approve its own requests or switch off its limits, because that takes direct database access, which it never has.
 
 ## Rules run in order
 
 The first rule that fails gives the answer. The agent is told which rule stopped it, so it can change course instead of retrying blindly. Yes and no decisions are both recorded.
 
-Right after the scope check comes an optional one: with `--registry-enforce`, a model or tool must also be approved in the [AI Registry](registry.md), or the request stops with the rule `registry_unapproved`.
+| # | Check | Rule id | HTTP |
+|---|---|---|---|
+| 1 | killed or revoked | `agent_killed`, `agent_revoked` | 403 |
+| 2 | tool, model, payee and asset lists | `scope_tool`, `scope_model`, `scope_payee`, `asset_not_allowed` | 403 |
+| 3 | AI Registry (with `--registry-enforce`) | `registry_unapproved` | 403 |
+| 4 | largest single payment | `max_per_payment` | 403 |
+| 5 | spend per minute | `velocity` | 429 |
+| 6 | task budget | `budget_task` | 429 |
+| 7 | daily budget | `budget_daily` | 429 |
+| 8 | monthly budget | `budget_monthly` | 429 |
+| 9 | the account's daily and monthly budgets | `account_budget_daily`, `account_budget_monthly` | 429 |
+| 10 | approval threshold | `approval_threshold` | 202, waits for a person |
+
+"May not at all" comes before "not right now", the narrower window before the wider one, and a person is asked only about a request that would otherwise go through. The asset check uses the asset the paid tool names in its 402 and runs before anything is signed; a tool that names no usable asset is refused.
 
 ## When a person must approve
 
@@ -46,5 +66,6 @@ The rules also exist as [Cedar](https://www.cedarpolicy.com) policies kept in gi
 
 ## Where the limits are soft
 
+- **Account velocity and task limits are per agent.** An account's per-minute and per-task limits cap each agent's own counter; only the account's daily and monthly budgets add up all its agents.
 - **Task budgets rely on the client.** The client names the task, so a hostile agent can invent a new one for each call.
 - **Budget checks use an estimate.** If our price table is out of date or a request is very large, one call can occasionally land over budget. The account balance is the real ceiling.

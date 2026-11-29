@@ -192,8 +192,14 @@ func TestVaultNotAskedWhenPolicyRefuses(t *testing.T) {
 		{"payee not allowed", func(s *policy.Scope, _ common.Address) {
 			s.Payees = []string{"0x000000000000000000000000000000000000dEaD"}
 		}, 403},
-		{"approval needed", func(s *policy.Scope, p common.Address) { s.Payees = []string{p.Hex()}; s.ApprovalThreshold = policy.Limit(5_000_000) }, 202},
-		{"daily budget", func(s *policy.Scope, p common.Address) { s.Payees = []string{p.Hex()}; s.DailyBudget = policy.Limit(5_000_000) }, 429},
+		{"approval needed", func(s *policy.Scope, p common.Address) {
+			s.Payees = []string{p.Hex()}
+			s.ApprovalThreshold = policy.Limit(5_000_000)
+		}, 202},
+		{"daily budget", func(s *policy.Scope, p common.Address) {
+			s.Payees = []string{p.Hex()}
+			s.DailyBudget = policy.Limit(5_000_000)
+		}, 429},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -331,7 +337,10 @@ func TestVaultBadSignatureKeepsHoldUntilWindowCloses(t *testing.T) {
 // An approved payment tells Vault who approved it.
 func TestVaultApprovedPaymentNamesApprover(t *testing.T) {
 	r := newVaultRig(t)
-	r.setScope(func(s *policy.Scope) { s.Payees = []string{r.payTo.Hex()}; s.ApprovalThreshold = policy.Limit(5_000_000) })
+	r.setScope(func(s *policy.Scope) {
+		s.Payees = []string{r.payTo.Hex()}
+		s.ApprovalThreshold = policy.Limit(5_000_000)
+	})
 	_, m, _ := r.pay("echo", "v-appr")
 	id, _ := m["approval_id"].(string)
 	if id == "" || len(r.vault.Bodies()) != 0 {
@@ -403,7 +412,10 @@ func TestApprovedByIsAlwaysAValidReason(t *testing.T) {
 // store) still pays after approval.
 func TestVaultApproverWithControlCharPays(t *testing.T) {
 	r := newVaultRig(t)
-	r.setScope(func(s *policy.Scope) { s.Payees = []string{r.payTo.Hex()}; s.ApprovalThreshold = policy.Limit(5_000_000) })
+	r.setScope(func(s *policy.Scope) {
+		s.Payees = []string{r.payTo.Hex()}
+		s.ApprovalThreshold = policy.Limit(5_000_000)
+	})
 	_, m, _ := r.pay("echo", "v-appr-nl")
 	id, _ := m["approval_id"].(string)
 	if _, err := r.srv.Approvals.Allow(context.Background(), id, "ali\nce"+strings.Repeat("x", 300)); err != nil {

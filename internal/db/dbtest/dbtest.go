@@ -19,7 +19,12 @@ import (
 // migrations, and drops it on cleanup, so tests can run in parallel.
 // If DATABASE_URL is unset or unreachable the test is skipped, unless
 // AG_REQUIRE_DB=1 (CI and hand verification), where it fails.
-func New(t testing.TB) *pgxpool.Pool {
+func New(t testing.TB) *pgxpool.Pool { t.Helper(); return NewAt(t, "") }
+
+// NewAt is New with the migrations applied up to and including version last
+// ("" for all), so a test can seed the schema an older release left and then
+// run the rest with db.Migrate.
+func NewAt(t testing.TB, last string) *pgxpool.Pool {
 	t.Helper()
 	ctx := context.Background()
 	require := os.Getenv("AG_REQUIRE_DB") == "1"
@@ -74,7 +79,7 @@ func New(t testing.TB) *pgxpool.Pool {
 		}
 	})
 
-	if _, err := db.Migrate(ctx, pool); err != nil {
+	if _, err := db.MigrateUntil(ctx, pool, last); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	return pool

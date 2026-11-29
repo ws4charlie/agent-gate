@@ -200,7 +200,10 @@ func TestMCPPaymentOutsidePolicyNeverSigns(t *testing.T) {
 // Over the approval threshold: queued, nothing signed; after approval the replay pays once.
 func TestMCPPaymentApprovalPath(t *testing.T) {
 	p := newPayMCPEnv(t)
-	p.setScope(func(sc *policy.Scope) { sc.Payees = []string{p.payTo.Hex()}; sc.ApprovalThreshold = policy.Limit(5_000_000) })
+	p.setScope(func(sc *policy.Scope) {
+		sc.Payees = []string{p.payTo.Hex()}
+		sc.ApprovalThreshold = policy.Limit(5_000_000)
+	})
 	resp, b := p.call("mp-3")
 	_, data := rpcErr(t, b)
 	id, _ := data["approval_id"].(string)

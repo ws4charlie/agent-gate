@@ -534,14 +534,20 @@ func TestApprovalSweepReleasesHolds(t *testing.T) {
 func TestApprovedRequestStillMeetsTheBudget(t *testing.T) {
 	e := newEnv(t, 10*usd, nil)
 	est := estimate(chatBody("oa/m", false))
-	e.setScope(func(s *policy.Scope) { s.ApprovalThreshold = policy.Limit(est - 1); s.DailyBudget = policy.Limit(est * 3) })
+	e.setScope(func(s *policy.Scope) {
+		s.ApprovalThreshold = policy.Limit(est - 1)
+		s.DailyBudget = policy.Limit(est * 3)
+	})
 	hdr := map[string]string{"Idempotency-Key": "big-5"}
 	_, b := e.do("/v1/chat/completions", chatBody("oa/m", false), hdr)
 	id := jsonBody(t, b)["approval_id"].(string)
 	if _, err := e.srv.Approvals.Allow(context.Background(), id, "alice"); err != nil {
 		t.Fatal(err)
 	}
-	e.setScope(func(s *policy.Scope) { s.ApprovalThreshold = policy.Limit(est - 1); s.DailyBudget = policy.Limit(est - 1) }) // the limit shrank
+	e.setScope(func(s *policy.Scope) {
+		s.ApprovalThreshold = policy.Limit(est - 1)
+		s.DailyBudget = policy.Limit(est - 1)
+	}) // the limit shrank
 	resp, b := e.do("/v1/chat/completions", chatBody("oa/m", false), hdr)
 	if resp.StatusCode != 429 || errCode(jsonBody(t, b)) != policy.RuleBudgetDaily {
 		t.Fatalf("%d %s", resp.StatusCode, b)

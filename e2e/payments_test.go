@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"math/big"
@@ -23,6 +24,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/ws4charlie/agent-gate/internal/agents"
 	"github.com/ws4charlie/agent-gate/internal/audit"
 	"github.com/ws4charlie/agent-gate/internal/db/dbtest"
 	"github.com/ws4charlie/agent-gate/internal/gatecred"
@@ -507,5 +509,100 @@ func TestAnvilReportByAgentReconcilesWithRealTransfers(t *testing.T) {
 	}
 	if got := r.tokenBalance(r.payTo); got != echoAtomic {
 		t.Fatalf("payee has %d", got)
+	}
+}
+
+// setScope replaces the agent's scope (the engine reads it fresh per request).
+func (r *rig) setScope(f func(*policy.Scope)) {
+	r.t.Helper()
+	sc := policy.DefaultScope()
+	sc.Payees = []string{r.payTo.Hex()}
+	f(&sc)
+	b, _ := json.Marshal(sc)
+	if _, err := r.pool.Exec(context.Background(), `UPDATE agents SET scope=$1 WHERE account_id=$2`, b, r.acct); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+// refusedBeforeVault asserts a payment refused with rule: QuorumVault was
+// never asked, nothing reached the node, and the hold was released.
+func (r *rig) refusedBeforeVault(idem string, code int, rule string) {
+	r.t.Helper()
+	before := r.head()
+	got, m := r.pay("echo", idem)
+	if got != code || !strings.Contains(fmt.Sprint(m), rule) {
+		r.t.Fatalf("%d %v, want %d %s", got, m, code, rule)
+	}
+	if r.qv.Signs() != 0 || r.vs.Attempts() != 0 || len(r.qv.Bodies()) != 0 || r.qv.TokenFetches() != 0 {
+		r.t.Fatalf("QuorumVault was asked: signs %d, attempts %d, bodies %d", r.qv.Signs(), r.vs.Attempts(), len(r.qv.Bodies()))
+	}
+	if r.head() != before || r.tokenBalance(r.payTo) != 0 {
+		r.t.Fatal("a transaction reached the node")
+	}
+	if got := r.entryKinds(); got != "hold,release" {
+		r.t.Fatalf("entries %s", got)
+	}
+	r.noActiveHolds()
+}
+
+// P5, on anvil 31337: the tool asks to be paid in an asset that is not on the
+// agent's asset allowlist. The gateway refuses before anything is signed.
+func TestAnvilAssetNotOnAllowlistSendsNothing(t *testing.T) {
+	r := newRig(t)
+	if r.vs.Network() != "eip155:31337" {
+		t.Fatalf("network %s, want anvil's eip155:31337", r.vs.Network())
+	}
+	r.setScope(func(s *policy.Scope) {
+		s.Assets = []string{"eip155:31337/erc20:0x00000000000000000000000000000000000000bb"} // not the token the tool names
+	})
+	r.refusedBeforeVault("asset-1", 403, policy.RuleAssetNotAllowed)
+}
+
+// The same payment with the tool's asset on the allowlist (written in the
+// pair form, any case) is signed and settles.
+func TestAnvilAllowedAssetPays(t *testing.T) {
+	r := newRig(t)
+	asset, err := policy.CanonicalAsset("eip155:31337:" + r.token.Hex()) // EIP-55 mixed case; stored lower case
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.setScope(func(s *policy.Scope) { s.Assets = []string{asset} })
+	if code, m := r.pay("echo", "asset-ok"); code != 200 {
+		t.Fatalf("%d %v", code, m)
+	}
+	if r.qv.Signs() != 1 || r.tokenBalance(r.payTo) != 10000 {
+		t.Fatalf("signs %d, payee %d", r.qv.Signs(), r.tokenBalance(r.payTo))
+	}
+}
+
+// The per-payment maximum and the account's budgets refuse before Vault too,
+// and a stored 0 is a real zero.
+func TestAnvilNewLimitsSendNothing(t *testing.T) {
+	ctx := context.Background()
+	for _, c := range []struct {
+		name  string
+		scope func(*policy.Scope)
+		acct  *policy.AccountPolicy
+		code  int
+		rule  string
+	}{
+		{"max per payment", func(s *policy.Scope) { s.MaxPerPayment = policy.Limit(usd / 200) }, nil, 403, policy.RuleMaxPerPayment},
+		{"zero daily", func(s *policy.Scope) { s.DailyBudget = policy.Limit(0) }, nil, 429, policy.RuleBudgetDaily},
+		{"zero monthly", func(s *policy.Scope) { s.MonthlyBudget = policy.Limit(0) }, nil, 429, policy.RuleBudgetMonthly},
+		{"account daily", func(*policy.Scope) {}, &policy.AccountPolicy{DailyBudget: policy.Limit(usd / 200)}, 429, policy.RuleAccountDaily},
+		{"account monthly zero", func(*policy.Scope) {}, &policy.AccountPolicy{MonthlyBudget: policy.Limit(0)}, 429, policy.RuleAccountMonthly},
+		{"account max per payment", func(*policy.Scope) {}, &policy.AccountPolicy{MaxPerPayment: policy.Limit(usd / 200)}, 403, policy.RuleMaxPerPayment},
+		{"account asset list", func(*policy.Scope) {}, &policy.AccountPolicy{Assets: []string{"eip155:31337/erc20:0x00000000000000000000000000000000000000bb"}}, 403, policy.RuleAssetNotAllowed},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newRig(t)
+			r.setScope(c.scope)
+			if c.acct != nil {
+				if err := agents.NewStore(r.pool).SetAccountPolicy(ctx, r.acct, *c.acct); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r.refusedBeforeVault("lim-1", c.code, c.rule)
+		})
 	}
 }

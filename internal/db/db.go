@@ -36,6 +36,12 @@ const migrateLock = 0x61675f6d // "ag_m"
 // schema_migrations, in filename order, each in its own transaction.
 // It returns the versions applied by this call.
 func Migrate(ctx context.Context, pool *pgxpool.Pool) ([]string, error) {
+	return MigrateUntil(ctx, pool, "")
+}
+
+// MigrateUntil is Migrate stopping after version last ("" applies all). It
+// is for tests that need the schema as an older release left it.
+func MigrateUntil(ctx context.Context, pool *pgxpool.Pool, last string) ([]string, error) {
 	files, err := fs.Glob(migrations.FS, "*.sql")
 	if err != nil {
 		return nil, err
@@ -61,6 +67,9 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) ([]string, error) {
 	var applied []string
 	for _, f := range files {
 		version := strings.TrimSuffix(f, ".sql")
+		if last != "" && version > last {
+			break
+		}
 		var done bool
 		if err := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = $1)`, version).Scan(&done); err != nil {
 			return applied, err
