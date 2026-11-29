@@ -60,6 +60,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		err = bankCmd(ctx, args[1:], stdout)
 	case "console":
 		err = consoleCmd(ctx, args[1:], stdout)
+	case "console-api":
+		err = consoleAPICmd(ctx, args[1:], stdout)
 	case "gatecred":
 		err = gatecredCmd(args[1:], stdout)
 	case "help", "-h", "--help":
@@ -97,6 +99,7 @@ commands:
   bank        list | show | simulate-return: Mercury ACH payments and their audit chain
   registry    add | list | status | remove | gaps: the catalogue of allowed models, tools and agents
   console     the local web console: overview, controls, research tasks
+  console-api the product console's read API (OIDC bearer tokens, roles, tenants)
   gatecred    keygen [--file F] [--kid K]: the key Gate signs QuorumVault credentials with
               install --from F --to T: copy that key (e.g. from a Secret volume) into the form the gateway loads`)
 }

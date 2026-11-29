@@ -79,7 +79,22 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) ([]string, error) {
 	return applied, nil
 }
 
+// noTxMarker, as a migration's first line, applies it outside a transaction,
+// one statement at a time (each ends with ";" at the end of a line): CREATE
+// INDEX CONCURRENTLY cannot run in one. Such a file must be safe to run again
+// from the start, since a failure part-way leaves earlier statements applied.
+const noTxMarker = "-- agentgate:no-transaction"
+
 func applyOne(ctx context.Context, conn *pgxpool.Conn, version, body string) error {
+	if strings.HasPrefix(body, noTxMarker+"\n") {
+		for _, stmt := range splitStatements(body) {
+			if _, err := conn.Exec(ctx, stmt, pgx.QueryExecModeSimpleProtocol); err != nil {
+				return err
+			}
+		}
+		_, err := conn.Exec(ctx, `INSERT INTO schema_migrations (version) VALUES ($1)`, version)
+		return err
+	}
 	tx, err := conn.Begin(ctx)
 	if err != nil {
 		return err
@@ -93,4 +108,27 @@ func applyOne(ctx context.Context, conn *pgxpool.Conn, version, body string) err
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// splitStatements cuts a no-transaction migration into its statements: lines
+// up to one ending in ";". Comment-only and blank lines are dropped.
+func splitStatements(body string) []string {
+	var out []string
+	var cur strings.Builder
+	for _, line := range strings.Split(body, "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" || strings.HasPrefix(t, "--") {
+			continue
+		}
+		cur.WriteString(line)
+		cur.WriteString("\n")
+		if strings.HasSuffix(t, ";") {
+			out = append(out, cur.String())
+			cur.Reset()
+		}
+	}
+	if strings.TrimSpace(cur.String()) != "" {
+		out = append(out, cur.String())
+	}
+	return out
 }

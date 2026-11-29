@@ -1,0 +1,342 @@
+openapi: 3.1.0
+info:
+  title: AgentGate console API
+  version: 1.0.0
+  description: |
+    The read API of the product console (allowra-console), served by
+    `agentgate console-api`. Every endpoint needs an OIDC bearer token from the
+    configured issuer and audience. The token's role claim maps to Admin,
+    Operator, Approver or Viewer (unknown roles are Viewer); every endpoint here
+    needs Viewer. The token's tenant claim selects the Gate accounts the caller
+    may see: every response holds only those accounts' rows. A token with no
+    tenant, or one this API does not serve, gets 403.
+
+    Money is `{nanos, usd}`: exact nanodollars and a display string.
+    Times are RFC 3339, UTC. The routes here and the server's routes are kept
+    equal by a test (internal/consoleapi/spec_test.go).
+servers:
+  - url: /
+security:
+  - bearer: []
+paths:
+  /console/v1/me:
+    get:
+      operationId: getMe
+      summary: The signed-in user, their roles and tenant, and the tenant's accounts.
+      responses:
+        "200":
+          description: The user.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Me"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+  /console/v1/overview:
+    get:
+      operationId: getOverview
+      summary: Spend today and this month, per-account budget use, payments today by rail, open approvals and alerts.
+      responses:
+        "200":
+          description: The overview.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Overview"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+  /console/v1/agents:
+    get:
+      operationId: listAgents
+      summary: Every agent of the tenant's accounts (revoked agents left out).
+      responses:
+        "200":
+          description: The agents, by name.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [agents]
+                properties:
+                  agents:
+                    type: array
+                    items: {$ref: "#/components/schemas/Agent"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+  /console/v1/agents/{id}:
+    get:
+      operationId: getAgent
+      summary: One agent. Another tenant's agent is 404, the same as one that does not exist.
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+      responses:
+        "200":
+          description: The agent.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Agent"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+  /console/v1/payments:
+    get:
+      operationId: listPayments
+      summary: Payments on both rails (x402 and bank), newest first, paged by cursor.
+      description: |
+        One row per payment request. The time range defaults to the last 30
+        days and may be at most 92 days; a page holds at most 200 rows.
+      parameters:
+        - {name: rail, in: query, schema: {type: string, enum: [x402, bank]}}
+        - {name: outcome, in: query, schema: {type: string, enum: [paid, refused, failed, pending]}}
+        - {name: agent, in: query, description: Agent id or name., schema: {type: string, maxLength: 200}}
+        - {name: from, in: query, description: Inclusive start (RFC 3339)., schema: {type: string, format: date-time}}
+        - {name: to, in: query, description: Exclusive end (RFC 3339); default now., schema: {type: string, format: date-time}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, description: next_cursor of the previous page., schema: {type: string}}
+      responses:
+        "200":
+          description: One page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [payments, next_cursor]
+                properties:
+                  payments:
+                    type: array
+                    items: {$ref: "#/components/schemas/Payment"}
+                  next_cursor:
+                    type: [string, "null"]
+                    description: Pass as cursor for the next page; null on the last page.
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+  /console/v1/policies:
+    get:
+      operationId: listPolicies
+      summary: The effective budgets, limits and allowlists of one agent or of every agent of one account (read only).
+      parameters:
+        - {name: agent, in: query, description: Agent id or name. Give exactly one of agent or account., schema: {type: string}}
+        - {name: account, in: query, description: Account id., schema: {type: string}}
+      responses:
+        "200":
+          description: The policies.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [policies]
+                properties:
+                  policies:
+                    type: array
+                    items: {$ref: "#/components/schemas/Policy"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+  /console/v1/vault/status:
+    get:
+      operationId: getVaultStatus
+      summary: Gate's own record of its QuorumVault signing (no Vault endpoint is called).
+      responses:
+        "200":
+          description: The status.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/VaultStatus"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  responses:
+    BadRequest:
+      description: A parameter is invalid.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    Unauthorized:
+      description: No token, or the token is not valid (signature, issuer, audience, expiry, key).
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    Forbidden:
+      description: The token names no tenant this API serves, or the role may not read this.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    NotFound:
+      description: No such object in the caller's tenant.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+  schemas:
+    Error:
+      type: object
+      required: [error, message]
+      properties:
+        error: {type: string, description: "A code: unauthorized, invalid_token, unknown_tenant, forbidden, bad_request, not_found, internal_error."}
+        message: {type: string}
+    USD:
+      type: object
+      required: [nanos, usd]
+      properties:
+        nanos: {type: integer, format: int64}
+        usd: {type: string}
+    Role:
+      type: string
+      enum: [admin, operator, approver, viewer]
+    Account:
+      type: object
+      required: [id, name]
+      properties:
+        id: {type: string}
+        name: {type: string}
+    Me:
+      type: object
+      required: [subject, name, roles, tenant, accounts]
+      properties:
+        subject: {type: string}
+        name: {type: string}
+        roles:
+          type: array
+          items: {$ref: "#/components/schemas/Role"}
+        tenant: {type: string}
+        accounts:
+          type: array
+          items: {$ref: "#/components/schemas/Account"}
+    AccountUse:
+      type: object
+      required: [id, name, status, balance, available, spend_today, spend_month, daily_budget, budget_used_pct]
+      properties:
+        id: {type: string}
+        name: {type: string}
+        status: {type: string, enum: [active, suspended, closed]}
+        balance: {$ref: "#/components/schemas/USD"}
+        available: {$ref: "#/components/schemas/USD"}
+        spend_today: {$ref: "#/components/schemas/USD"}
+        spend_month: {$ref: "#/components/schemas/USD"}
+        daily_budget: {$ref: "#/components/schemas/USD"}
+        budget_used_pct: {type: [number, "null"], description: Spend today as a percentage of daily_budget; null without a budget.}
+    Alert:
+      type: object
+      required: [kind, level, subject, detail, at]
+      properties:
+        kind: {type: string, enum: [low_balance, agent_killed, key_expiring, cert_expiring]}
+        level: {type: string, enum: [warn, bad]}
+        subject: {type: string}
+        detail: {type: string}
+        at: {type: [string, "null"], format: date-time}
+    Overview:
+      type: object
+      required: [at, spend_today, spend_month, accounts, payments_today, open_approvals, alerts]
+      properties:
+        at: {type: string, format: date-time}
+        spend_today: {$ref: "#/components/schemas/USD"}
+        spend_month: {$ref: "#/components/schemas/USD"}
+        accounts:
+          type: array
+          items: {$ref: "#/components/schemas/AccountUse"}
+        payments_today:
+          type: object
+          required: [x402, bank]
+          properties:
+            x402: {type: integer}
+            bank: {type: integer}
+        open_approvals: {type: integer}
+        alerts:
+          type: array
+          items: {$ref: "#/components/schemas/Alert"}
+    Scope:
+      type: object
+      required: [models, tools, payees, daily_budget, task_budget, velocity_per_minute, approval_threshold, secrets]
+      properties:
+        models: {type: array, items: {type: string}}
+        tools: {type: array, items: {type: string}}
+        payees: {type: array, items: {type: string}}
+        daily_budget: {$ref: "#/components/schemas/USD"}
+        task_budget: {$ref: "#/components/schemas/USD"}
+        velocity_per_minute: {$ref: "#/components/schemas/USD"}
+        approval_threshold: {$ref: "#/components/schemas/USD"}
+        secrets: {type: string, enum: [confirm, block]}
+    Agent:
+      type: object
+      required: [id, name, account_id, status, status_at, spend_today, scope, api_key, key_expires_at, prev_key_until, spiffe_id, rails]
+      properties:
+        id: {type: string}
+        name: {type: string}
+        account_id: {type: string}
+        status: {type: string, enum: [active, killed, near_limit], description: near_limit is an active agent with 80% or more of its daily budget spent.}
+        status_at: {type: [string, "null"], format: date-time}
+        spend_today: {$ref: "#/components/schemas/USD"}
+        scope: {$ref: "#/components/schemas/Scope"}
+        api_key: {type: string, enum: ["on", "off"], description: Whether the API key is accepted. The key itself is never returned.}
+        key_expires_at: {type: [string, "null"], format: date-time}
+        prev_key_until: {type: [string, "null"], format: date-time}
+        spiffe_id: {type: string}
+        rails:
+          type: array
+          description: Rails the agent paid on in the last 30 days.
+          items: {type: string, enum: [x402, bank]}
+    Policy:
+      type: object
+      required: [agent_id, agent_name, account_id, status, scope]
+      properties:
+        agent_id: {type: string}
+        agent_name: {type: string}
+        account_id: {type: string}
+        status: {type: string}
+        scope: {$ref: "#/components/schemas/Scope"}
+    Payment:
+      type: object
+      required: [id, rail, at, account_id, agent_id, agent_name, tool, status, outcome, amount, charged, payee, decision, rule, reason, vault_outcome, vault_code, tx_hash, bank_ref]
+      properties:
+        id: {type: string}
+        rail: {type: string, enum: [x402, bank]}
+        at: {type: string, format: date-time}
+        account_id: {type: string}
+        agent_id: {type: string}
+        agent_name: {type: string}
+        tool: {type: string}
+        status: {type: string, description: The audit status (x402) or the bank payment's state (bank).}
+        outcome: {type: string, enum: [paid, refused, failed, pending]}
+        amount: {$ref: "#/components/schemas/USD"}
+        charged: {$ref: "#/components/schemas/USD"}
+        payee: {type: string}
+        decision: {type: string, description: "Gate's policy decision: allow, deny or approval; empty when none was recorded."}
+        rule: {type: string}
+        reason: {type: string}
+        vault_outcome: {type: string, description: "QuorumVault's answer: signed, refused, bad_signature, unavailable or error; empty when Vault was not asked."}
+        vault_code: {type: string, description: Vault's refusal code.}
+        tx_hash: {type: string}
+        bank_ref: {type: string}
+    Count:
+      type: object
+      required: [key, count, last]
+      properties:
+        key: {type: string}
+        count: {type: integer}
+        last: {type: string, format: date-time}
+    VaultStatus:
+      type: object
+      required: [signer_configured, last_signed_at, window, outcomes, refusals, client_cert]
+      properties:
+        signer_configured: {type: boolean}
+        last_signed_at: {type: [string, "null"], format: date-time}
+        window: {type: string, description: The period outcomes and refusals cover.}
+        outcomes:
+          type: array
+          items: {$ref: "#/components/schemas/Count"}
+        refusals:
+          type: array
+          description: Vault refusal codes.
+          items: {$ref: "#/components/schemas/Count"}
+        client_cert:
+          oneOf:
+            - type: "null"
+            - type: object
+              required: [not_after, subject]
+              properties:
+                not_after: {type: string, format: date-time}
+                subject: {type: string}

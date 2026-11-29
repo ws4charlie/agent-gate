@@ -1,4 +1,4 @@
-# CI render: vault signer with every optional setting, anvil, paid tool. Placeholders only.
+# CI render: vault signer with every optional setting, anvil, paid tool, console API. Placeholders only.
 database: {existingSecret: agentgate-db}
 chain: {rpcUrlSecret: {name: agentgate-rpc}}   # the Secret form; values-local.yaml uses the literal
 payments:
@@ -15,6 +15,14 @@ vault:
   credTTL: 60s
   existingSecret: agentgate-vault
 gateCred: {existingSecret: agentgate-gate-cred, kid: gate-test}
+consoleApi:
+  enabled: true
+  issuer: https://idp.example.invalid/realms/acme
+  audience: allowra-console-api
+  roleClaim: realm_access.roles
+  tenants: {acme: [00000000-0000-4000-8000-0000000000a1]}
+  origins: [https://console.example.invalid]
+  lowBalanceUSD: "5"
 paidtool:
   enabled: true
   network: anvil
@@ -26,3 +34,4 @@ networkPolicy:
     vault: [{to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: qv}}}], ports: [{port: 8443}]}]
     tokenProvider: [{to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: qv}}}], ports: [{port: 8443}]}]
     chainRpc: [{to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: qv}}}], ports: [{port: 8545}]}]
+    identityProvider: [{to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: qv}}}], ports: [{port: 8443}]}]

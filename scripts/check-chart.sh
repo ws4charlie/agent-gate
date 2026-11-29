@@ -43,6 +43,23 @@ done
 
 if helm template t "$chart" >/dev/null 2>&1; then bad "the defaults render without database.existingSecret"; fi
 
+# The console API: rendered only when enabled (vault values), never on the
+# default (sim values). It gets the Vault URL and the client certificate only:
+# no key, CA, client secret or Gate credential key.
+grep -q 'name: t-agentgate-console-api$' "$tmp/vault.yaml" || bad "vault: consoleApi.enabled renders no console-api objects"
+for k in Deployment Service ConfigMap NetworkPolicy; do
+  awk -v k="$k" '/^kind: /{kind=$2} /name: t-agentgate-console-api$/{if (kind==k) found=1} END{exit !found}' "$tmp/vault.yaml" ||
+    bad "vault: no console-api $k"
+done
+if grep -q 'console-api' "$tmp/sim.yaml"; then bad "sim: renders console-api with consoleApi.enabled=false"; fi
+capi=$(awk '/^kind: Deployment$/{d=1; buf=""} d{buf=buf"\n"$0} /^---$/{if (d && buf ~ /console-api/) print buf; d=0} END{if (d && buf ~ /console-api/) print buf}' "$tmp/vault.yaml")
+for v in AG_CONSOLE_API_ISSUER AG_CONSOLE_API_AUDIENCE AG_CONSOLE_API_TENANTS AG_CONSOLE_API_ORIGINS AG_VAULT_URL AG_VAULT_CERT DATABASE_URL; do
+  grep -q "name: $v" <<<"$capi" || bad "console-api: $v is not set"
+done
+for v in AG_VAULT_KEY AG_VAULT_CA AG_VAULT_CLIENT_SECRET_FILE AG_GATE_CRED AG_PAYMENTS tls.key client_secret; do
+  if grep -q "$v" <<<"$capi"; then bad "console-api: gets $v"; fi
+done
+
 # Each validation refuses a bad setting with its own message.
 # must_fail <base: sim|vault> <expected message part> <helm args...>
 must_fail() {
@@ -64,6 +81,12 @@ must_fail vault "networkPolicy.egress.tokenProvider is required" --set networkPo
 printf 'networkPolicy:\n  egress:\n    vault: [{to: [{namespaceSelector: {}}]}]\n' > "$tmp/noports.yaml"
 must_fail vault "every rule needs ports" -f "$tmp/noports.yaml"
 must_fail sim "image.digest must be" --set image.digest=latest
+must_fail vault "consoleApi.issuer is required" --set consoleApi.issuer=
+must_fail vault "consoleApi.audience is required" --set consoleApi.audience=
+must_fail vault "consoleApi.tenants is required" --set consoleApi.tenants=null
+must_fail vault "consoleApi.origins" --set 'consoleApi.origins={*}'
+must_fail vault "consoleApi.origins" --set 'consoleApi.origins={http://console.example.invalid}'
+must_fail vault "networkPolicy.egress.identityProvider is required" --set networkPolicy.egress.identityProvider=null
 # Payments on a chain without the Vault settings: there is no other signer.
 must_fail sim "vault.url is required with payments on anvil" --set payments.network=anvil,paidtool.network=anvil,chain.rpcUrl=http://anvil:8545,networkPolicy.enabled=false
 must_fail sim "gateCred.existingSecret is required" --set networkPolicy.enabled=false,payments.network=base-sepolia,payments.paidtoolTools=null,chain.rpcUrl=http://rpc,vault.url=u,vault.walletId=w,vault.walletAddress=a,vault.tokenUrl=t,vault.clientId=c,vault.audience=q,vault.existingSecret=s

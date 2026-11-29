@@ -1,0 +1,270 @@
+// Package consoleapi is the read API the product console (allowra-console)
+// calls: OIDC bearer tokens, four roles, and a tenant on every query. It runs
+// as its own process (`agentgate console-api`) next to the gateway and reads
+// the same database, in read-only transactions. The API is described in
+// api/console-v1.yaml; a test keeps the two in step.
+package consoleapi
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/ws4charlie/agent-gate/internal/money"
+)
+
+// Config is how the API is started.
+type Config struct {
+	Verifier    *Verifier
+	RoleClaim   string   // default "roles"; Keycloak's realm_access.roles is always a fallback
+	TenantClaim string   // default "org"
+	Tenants     Tenants  // tenant id -> account ids
+	Origins     []string // console origins allowed by CORS, exact match
+	// LowBalance raises an alert for an account whose available balance is
+	// below it; 0: no low-balance alert.
+	LowBalance money.Nanos
+	// VaultConfigured says the gateway signs through QuorumVault (its
+	// AG_VAULT_URL is set); VaultCertFile is the client certificate it uses,
+	// read only for its expiry. Both are optional.
+	VaultConfigured bool
+	VaultCertFile   string
+	Log             *slog.Logger
+}
+
+type Server struct {
+	cfg  Config
+	pool *pgxpool.Pool
+	now  func() time.Time
+}
+
+func New(cfg Config, pool *pgxpool.Pool) (*Server, error) {
+	if cfg.Verifier == nil {
+		return nil, errors.New("console-api: no token verifier")
+	}
+	if len(cfg.Tenants) == 0 {
+		return nil, errors.New("console-api: no tenant is configured")
+	}
+	for _, o := range cfg.Origins {
+		if o == "*" || o == "" || strings.HasSuffix(o, "/") || !(strings.HasPrefix(o, "https://") || isLoopbackHTTP(o+"/")) {
+			return nil, errors.New("console-api: an allowed origin must be an exact https origin such as https://console.example.com (http only for localhost), not " + o)
+		}
+	}
+	if cfg.RoleClaim == "" {
+		cfg.RoleClaim = "roles"
+	}
+	if cfg.TenantClaim == "" {
+		cfg.TenantClaim = "org"
+	}
+	if cfg.Log == nil {
+		cfg.Log = slog.Default()
+	}
+	return &Server{cfg: cfg, pool: pool, now: time.Now}, nil
+}
+
+// Route is one API endpoint and the query parameters it takes; Routes is
+// the list the OpenAPI spec must match. Any other query parameter is a 400.
+type Route struct {
+	Method, Path string
+	Query        []string
+}
+
+type endpoint struct {
+	Route
+	h func(http.ResponseWriter, *http.Request, Principal)
+}
+
+func (s *Server) endpoints() []endpoint {
+	get := func(p string, h func(http.ResponseWriter, *http.Request, Principal), query ...string) endpoint {
+		return endpoint{Route{http.MethodGet, p, query}, h}
+	}
+	return []endpoint{
+		get("/console/v1/me", s.handleMe),
+		get("/console/v1/overview", s.handleOverview),
+		get("/console/v1/agents", s.handleAgents),
+		get("/console/v1/agents/{id}", s.handleAgent),
+		get("/console/v1/payments", s.handlePayments, "rail", "outcome", "agent", "from", "to", "limit", "cursor"),
+		get("/console/v1/policies", s.handlePolicies, "agent", "account"),
+		get("/console/v1/vault/status", s.handleVaultStatus),
+	}
+}
+
+// Routes lists every API endpoint.
+func (s *Server) Routes() []Route {
+	var out []Route
+	for _, e := range s.endpoints() {
+		out = append(out, e.Route)
+	}
+	return out
+}
+
+// Handler serves /healthz, /readyz and the API.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok\n")) })
+	mux.HandleFunc("GET /readyz", s.handleReady)
+	for _, e := range s.endpoints() {
+		// Every endpoint in U2a is a read and needs at least Viewer.
+		mux.Handle(e.Method+" "+e.Path, s.authed(RoleViewer, onlyQuery(e.Query, e.h)))
+	}
+	mux.HandleFunc("/console/", func(w http.ResponseWriter, r *http.Request) {
+		writeErr(w, http.StatusNotFound, "not_found", "no such endpoint")
+	})
+	return s.cors(securityHeaders(mux))
+}
+
+func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	if err := s.pool.Ping(ctx); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, "not_ready", "database unreachable")
+		return
+	}
+	if err := s.cfg.Verifier.Ready(ctx); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, "not_ready", "identity provider keys unavailable")
+		return
+	}
+	w.Write([]byte("ok\n"))
+}
+
+func securityHeaders(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		h.ServeHTTP(w, r)
+	})
+}
+
+// cors allows only the configured console origins, by exact match. The API
+// uses a bearer header, so no credentials (cookies) are ever allowed.
+func (s *Server) cors(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		allowed := origin != "" && slices.Contains(s.cfg.Origins, origin)
+		if origin != "" {
+			w.Header().Add("Vary", "Origin")
+		}
+		if r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != "" {
+			if !allowed {
+				writeErr(w, http.StatusForbidden, "origin_not_allowed", "this origin may not call the console API")
+				return
+			}
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Methods", "GET")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization")
+			w.Header().Set("Access-Control-Max-Age", "600")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if allowed {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+		}
+		h.ServeHTTP(w, r)
+	})
+}
+
+// authed checks the bearer token, maps roles and the tenant, and refuses a
+// request without the role or without a known tenant.
+func (s *Server) authed(min Role, h func(http.ResponseWriter, *http.Request, Principal)) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := bearer(r)
+		if err != nil {
+			w.Header().Set("WWW-Authenticate", `Bearer`)
+			writeErr(w, http.StatusUnauthorized, "unauthorized", "a bearer token is required")
+			return
+		}
+		claims, err := s.cfg.Verifier.Verify(r.Context(), raw)
+		if err != nil {
+			s.cfg.Log.Info("console-api: token refused", "err", err)
+			w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
+			writeErr(w, http.StatusUnauthorized, "invalid_token", "the token is not valid")
+			return
+		}
+		p := Principal{Subject: claims["sub"].(string), Name: nameFrom(claims), Roles: rolesFrom(claims, s.cfg.RoleClaim),
+			Tenant: tenantFrom(claims, s.cfg.TenantClaim)}
+		accts, ok := s.cfg.Tenants[p.Tenant]
+		if p.Tenant == "" || !ok {
+			writeErr(w, http.StatusForbidden, "unknown_tenant", "the token names no tenant this API serves")
+			return
+		}
+		p.Accounts = accts
+		if !allows(p, min) {
+			writeErr(w, http.StatusForbidden, "forbidden", "your role may not read this")
+			return
+		}
+		h(w, r.WithContext(withPrincipal(r.Context(), p)), p)
+	})
+}
+
+// onlyQuery refuses a query parameter the endpoint does not take, or one given twice.
+func onlyQuery(names []string, h func(http.ResponseWriter, *http.Request, Principal)) func(http.ResponseWriter, *http.Request, Principal) {
+	return func(w http.ResponseWriter, r *http.Request, p Principal) {
+		for k, v := range r.URL.Query() {
+			if !slices.Contains(names, k) {
+				writeErr(w, http.StatusBadRequest, "bad_request", "unknown parameter "+k)
+				return
+			}
+			if len(v) > 1 {
+				writeErr(w, http.StatusBadRequest, "bad_request", "parameter "+k+" given more than once")
+				return
+			}
+		}
+		h(w, r, p)
+	}
+}
+
+// allows says whether p may use an endpoint that needs min. Viewer is the
+// floor every signed-in user has; the others are matched exactly (U3+).
+func allows(p Principal, min Role) bool {
+	if min == RoleViewer {
+		return len(p.Roles) > 0
+	}
+	return p.Has(min) || (min != RoleApprover && p.Has(RoleAdmin))
+}
+
+type apiError struct {
+	Error   string `json:"error"`
+	Message string `json:"message"`
+}
+
+func writeErr(w http.ResponseWriter, status int, code, msg string) {
+	writeJSON(w, status, apiError{Error: code, Message: msg})
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// usd is a money amount: exact nanos and a display string.
+type usd struct {
+	Nanos int64  `json:"nanos"`
+	USD   string `json:"usd"`
+}
+
+func dollars(n int64) usd { return usd{Nanos: n, USD: money.Nanos(n).String()} }
+
+// ConfigurePool sets what every console API connection needs: read-only
+// transactions (the API never writes, and the database refuses it if a bug
+// tried) and times decoded in UTC, as the spec promises.
+func ConfigurePool(pc *pgxpool.Config) {
+	pc.ConnConfig.RuntimeParams["default_transaction_read_only"] = "on"
+	prev := pc.AfterConnect
+	pc.AfterConnect = func(ctx context.Context, c *pgx.Conn) error {
+		c.TypeMap().RegisterType(&pgtype.Type{Name: "timestamptz", OID: pgtype.TimestamptzOID,
+			Codec: &pgtype.TimestamptzCodec{ScanLocation: time.UTC}})
+		if prev != nil {
+			return prev(ctx, c)
+		}
+		return nil
+	}
+}
