@@ -114,7 +114,7 @@ paths:
   /console/v1/agents/{id}/kill:
     post:
       operationId: killAgent
-      summary: Kill an agent. Its next request is refused, on every rail (a request already past its policy check may still finish). Killing a killed agent changes nothing.
+      summary: Kill an agent. Its next request is refused, on every rail, and so is a request in flight that has not been charged yet (refused at its charge, before anything is signed or sent). A payment charged before the kill may still complete. Killing a killed agent changes nothing.
       parameters:
         - {name: id, in: path, required: true, schema: {type: string}}
         - {$ref: "#/components/parameters/IfMatchOrStar"}

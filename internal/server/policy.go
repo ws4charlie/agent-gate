@@ -271,7 +271,11 @@ func (c *call) charge(h ledger.Hold, req policy.Request) bool {
 		c.fail(http.StatusInternalServerError, audit.StatusInternal, "internal_error", "internal error", nil)
 		return false
 	case rule != "":
-		d := policy.Decision{Verdict: policy.Deny, Rule: rule, Reason: "limit reached while this request was being admitted"}
+		reason := "limit reached while this request was being admitted"
+		if rule == policy.RuleKilled || rule == policy.RuleRevoked {
+			reason = "the agent was stopped while this request was being admitted"
+		}
+		d := policy.Decision{Verdict: policy.Deny, Rule: rule, Reason: reason}
 		c.logDecision(req, d, "")
 		c.release(h, "policy: "+rule)
 		c.denyResponse(d)
