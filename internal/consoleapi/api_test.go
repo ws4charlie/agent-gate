@@ -58,6 +58,10 @@ func (b *syncBuffer) Write(p []byte) (int, error) {
 }
 func (b *syncBuffer) String() string { b.mu.Lock(); defer b.mu.Unlock(); return b.b.String() }
 
+// rigClock is the rig's "now": the seed's timestamps and the server's clock
+// both read it, so a test can pin the time of day (G5c).
+var rigClock = time.Now
+
 func newRig(t *testing.T) *rig {
 	t.Helper()
 	return newRigPrefix(t, "")
@@ -100,6 +104,7 @@ func newRigPrefix(t *testing.T, prefix string) *rig {
 	if err != nil {
 		t.Fatal(err)
 	}
+	s.now = rigClock
 	srv := httptest.NewServer(s.Handler())
 	t.Cleanup(srv.Close)
 	return &rig{t: t, idp: idp, srv: srv, pool: pool, s: s, log: logBuf, rpc: stub}
@@ -123,8 +128,22 @@ func writeCert(t *testing.T, d time.Duration) string {
 
 func seed(t *testing.T, pool *pgxpool.Pool) {
 	t.Helper()
-	now := time.Now().UTC()
-	ago := func(s int) time.Time { return now.Add(-time.Duration(s) * time.Second) }
+	now := rigClock().UTC()
+	// ago(s) is s seconds before now, but never before today's UTC start: the
+	// overview counts "today" from UTC midnight, so just after it the offsets
+	// are scaled into the time since midnight (order kept, all ≤ now).
+	const maxAgo = 200 * time.Second // the largest offset below
+	sinceMidnight := now.Sub(now.Truncate(24 * time.Hour))
+	ago := func(s int) time.Time {
+		d := time.Duration(s) * time.Second
+		if d > maxAgo {
+			t.Fatalf("seed: ago(%d) is past maxAgo", s)
+		}
+		if sinceMidnight <= maxAgo {
+			d = time.Duration(float64(d) * float64(sinceMidnight) / float64(maxAgo+time.Second))
+		}
+		return now.Add(-d)
+	}
 	day := "day:" + now.Format("2006-01-02")
 	// scope is an agent's scope as stored since migration 0017: no daily
 	// budget (daily 0 here) is an absent field.
@@ -307,7 +326,20 @@ func rolesAndTenantsOnEveryEndpoint(t *testing.T, r *rig) {
 	}
 }
 
-func TestEndpointsContent(t *testing.T) {
+func TestEndpointsContent(t *testing.T) { endpointsContent(t) }
+
+// The overview counts "today" from UTC midnight. Seeded a few seconds after
+// it, every fixture must still fall on today (G5c: the test failed in the
+// first minutes of each UTC day).
+func TestEndpointsContentJustAfterUTCMidnight(t *testing.T) {
+	d := time.Now().UTC()
+	at := time.Date(d.Year(), d.Month(), d.Day(), 0, 0, 30, 0, time.UTC)
+	rigClock = func() time.Time { return at }
+	t.Cleanup(func() { rigClock = time.Now })
+	endpointsContent(t)
+}
+
+func endpointsContent(t *testing.T) {
 	r := newRig(t)
 	tok := r.idp.token("acme", "Operator")
 
