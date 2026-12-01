@@ -216,12 +216,21 @@ func (r *rig) tokenBalance(who common.Address) int64 {
 	return b.Int64()
 }
 
-func (r *rig) head() uint64 {
-	n, _, err := r.node.Head(context.Background())
+// chainState is what a payment that "sends nothing" must leave unchanged:
+// the payee's token balance and the facilitator's nonce (pending, so a sent
+// but unmined transaction counts). The head number is no signal: the node
+// mines a block before every settlement it simulates (F1).
+type chainState struct {
+	payee int64
+	nonce uint64
+}
+
+func (r *rig) onChain() chainState {
+	n, err := r.chain.Client.PendingNonceAt(context.Background(), crypto.PubkeyToAddress(r.chain.Facilitator.PublicKey))
 	if err != nil {
 		r.t.Fatal(err)
 	}
-	return n
+	return chainState{payee: r.tokenBalance(r.payTo), nonce: n}
 }
 
 func (r *rig) balance() ledger.Balance {
@@ -363,7 +372,7 @@ func TestAnvilPaymentSettles(t *testing.T) {
 // I10: an over-policy payment never reaches signing or the node.
 func TestAnvilOverPolicyPaymentSendsNothing(t *testing.T) {
 	r := newRig(t)
-	before := r.head()
+	before := r.onChain()
 	code, m := r.pay("premium", "refuse-1")
 	if code != 429 {
 		t.Fatalf("%d %v", code, m)
@@ -371,7 +380,7 @@ func TestAnvilOverPolicyPaymentSendsNothing(t *testing.T) {
 	if r.qv.Signs() != 0 || r.vs.Attempts() != 0 || len(r.qv.Bodies()) != 0 {
 		t.Fatalf("QuorumVault was asked: signs %d, attempts %d", r.qv.Signs(), r.vs.Attempts())
 	}
-	if r.head() != before || r.tokenBalance(r.payTo) != 0 {
+	if r.onChain() != before {
 		t.Fatal("a transaction reached the node")
 	}
 	if got := r.entryKinds(); got != "hold,release" {
@@ -530,7 +539,7 @@ func (r *rig) setScope(f func(*policy.Scope)) {
 // never asked, nothing reached the node, and the hold was released.
 func (r *rig) refusedBeforeVault(idem string, code int, rule string) {
 	r.t.Helper()
-	before := r.head()
+	before := r.onChain()
 	got, m := r.pay("echo", idem)
 	if got != code || !strings.Contains(fmt.Sprint(m), rule) {
 		r.t.Fatalf("%d %v, want %d %s", got, m, code, rule)
@@ -538,7 +547,7 @@ func (r *rig) refusedBeforeVault(idem string, code int, rule string) {
 	if r.qv.Signs() != 0 || r.vs.Attempts() != 0 || len(r.qv.Bodies()) != 0 || r.qv.TokenFetches() != 0 {
 		r.t.Fatalf("QuorumVault was asked: signs %d, attempts %d, bodies %d", r.qv.Signs(), r.vs.Attempts(), len(r.qv.Bodies()))
 	}
-	if r.head() != before || r.tokenBalance(r.payTo) != 0 {
+	if r.onChain() != before {
 		r.t.Fatal("a transaction reached the node")
 	}
 	if got := r.entryKinds(); got != "hold,release" {
