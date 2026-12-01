@@ -38,7 +38,7 @@ func TestAnvilKillDuringAdmissionSendsNothing(t *testing.T) {
 	r := newRig(t)
 	ctx := context.Background()
 	killOnAllow(t, func(q string) error { _, err := r.pool.Exec(ctx, q); return err })
-	before := r.head()
+	before := r.unpaid()
 	code, m := r.pay("echo", "kill-mid")
 	if code != http.StatusForbidden || !strings.Contains(fmt.Sprint(m), policy.RuleKilled) {
 		t.Fatalf("%d %v", code, m)
@@ -46,7 +46,7 @@ func TestAnvilKillDuringAdmissionSendsNothing(t *testing.T) {
 	if r.qv.Signs() != 0 || r.vs.Attempts() != 0 || len(r.qv.Bodies()) != 0 || r.qv.TokenFetches() != 0 {
 		t.Fatal("QuorumVault was asked")
 	}
-	if r.head() != before || r.tokenBalance(r.payTo) != 0 {
+	if r.onChain() != before {
 		t.Fatal("a transaction reached the node")
 	}
 	if got := r.entryKinds(); got != "hold,release" {
