@@ -129,6 +129,9 @@ func newRig(t *testing.T) *rig {
 	r.vs.SetClock(r.clock.Now)
 	payee, _ := crypto.GenerateKey() // an address nobody holds the key to
 	r.payTo = crypto.PubkeyToAddress(payee.PublicKey)
+	if b := r.tokenBalance(r.payTo); b != 0 {
+		t.Fatalf("a fresh payee holds %d", b)
+	}
 
 	ver := x402.NewVerifier(x402.Config{Network: node.Network(), Token: r.token, TokenName: "USDC", TokenVersion: "2",
 		PayTo: r.payTo, Chain: r.chain, Now: r.clock.Now})
@@ -231,6 +234,17 @@ func (r *rig) onChain() chainState {
 		r.t.Fatal(err)
 	}
 	return chainState{payee: r.tokenBalance(r.payTo), nonce: n}
+}
+
+// unpaid is onChain for a test whose payee has never been paid: it asserts the
+// payee starts at 0, so a pre-funded payee cannot hide a send.
+func (r *rig) unpaid() chainState {
+	r.t.Helper()
+	s := r.onChain()
+	if s.payee != 0 {
+		r.t.Fatalf("payee starts at %d, want 0", s.payee)
+	}
+	return s
 }
 
 func (r *rig) balance() ledger.Balance {
@@ -372,7 +386,7 @@ func TestAnvilPaymentSettles(t *testing.T) {
 // I10: an over-policy payment never reaches signing or the node.
 func TestAnvilOverPolicyPaymentSendsNothing(t *testing.T) {
 	r := newRig(t)
-	before := r.onChain()
+	before := r.unpaid()
 	code, m := r.pay("premium", "refuse-1")
 	if code != 429 {
 		t.Fatalf("%d %v", code, m)
@@ -539,7 +553,7 @@ func (r *rig) setScope(f func(*policy.Scope)) {
 // never asked, nothing reached the node, and the hold was released.
 func (r *rig) refusedBeforeVault(idem string, code int, rule string) {
 	r.t.Helper()
-	before := r.onChain()
+	before := r.unpaid()
 	got, m := r.pay("echo", idem)
 	if got != code || !strings.Contains(fmt.Sprint(m), rule) {
 		r.t.Fatalf("%d %v, want %d %s", got, m, code, rule)

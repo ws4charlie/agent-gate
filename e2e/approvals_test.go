@@ -136,7 +136,7 @@ func TestAnvilConsoleAllowReleasesThePayment(t *testing.T) {
 func TestAnvilConsoleDenyReleasesTheHold(t *testing.T) {
 	r := newRig(t)
 	r.setScope(func(s *policy.Scope) { s.ApprovalThreshold = policy.Limit(usd / 200) })
-	before := r.onChain()
+	before := r.unpaid()
 	_, m := r.pay("echo", "appr-deny")
 	id, _ := m["approval_id"].(string)
 	c := newConsole(t, dbURL(r.pool), r.acct)

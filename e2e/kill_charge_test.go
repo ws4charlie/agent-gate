@@ -38,7 +38,7 @@ func TestAnvilKillDuringAdmissionSendsNothing(t *testing.T) {
 	r := newRig(t)
 	ctx := context.Background()
 	killOnAllow(t, func(q string) error { _, err := r.pool.Exec(ctx, q); return err })
-	before := r.onChain()
+	before := r.unpaid()
 	code, m := r.pay("echo", "kill-mid")
 	if code != http.StatusForbidden || !strings.Contains(fmt.Sprint(m), policy.RuleKilled) {
 		t.Fatalf("%d %v", code, m)

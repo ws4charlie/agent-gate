@@ -229,6 +229,17 @@ func (p *payEnv) onChain() chainState {
 	return chainState{payee: p.chainBal(p.payTo), nonce: n}
 }
 
+// unpaid is onChain for a test whose payee has never been paid: it asserts the
+// payee starts at 0, so a pre-funded payee cannot hide a send.
+func (p *payEnv) unpaid() chainState {
+	p.t.Helper()
+	s := p.onChain()
+	if s.payee != 0 {
+		p.t.Fatalf("payee starts at %d, want 0", s.payee)
+	}
+	return s
+}
+
 func (p *env) entryKinds() []string {
 	rows, err := p.pool.Query(context.Background(), `SELECT kind FROM ledger_entries WHERE account_id=$1 AND kind <> 'deposit' ORDER BY id`, p.acct)
 	if err != nil {
@@ -310,7 +321,7 @@ func TestPaymentSettles(t *testing.T) {
 // leaves a ledger trail (hold, release) and an audit row.
 func TestRefusedPaymentNeverSigns(t *testing.T) {
 	p := newPayEnv(t)
-	before := p.onChain()
+	before := p.unpaid()
 	code, m, rid := p.pay("premium", "pay-refuse")
 	if code != 429 { // budget_daily: not now, as opposed to a scope refusal (403)
 		t.Fatalf("%d %v", code, m)
@@ -670,7 +681,7 @@ func TestPayeeOutsideScopeNeverSigns(t *testing.T) {
 		s.Payees = []string{"0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"}
 		s.DailyBudget = policy.Limit(usd)
 	})
-	before := p.onChain()
+	before := p.unpaid()
 	code, m, rid := p.pay("echo", "scope-1")
 	if code != 403 || !strings.Contains(string(mustJSON(m)), "scope_payee") {
 		t.Fatalf("%d %v", code, m)
