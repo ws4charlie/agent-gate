@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"math/big"
 	"net/http"
 	"net/url"
@@ -176,7 +177,8 @@ func scrubURL(err error, raw string) string {
 
 // walletSnap is one good read, converted.
 type walletSnap struct {
-	USDC       money.Nanos
+	USDC       money.Nanos // clamped to the largest Nanos when Saturated
+	Saturated  bool        // the USDC balance is above what Nanos holds; USDCAtomic is exact
 	USDCAtomic *big.Int
 	Wei        *big.Int
 	AsOf       time.Time
@@ -273,11 +275,23 @@ func (w *walletReader) readOnce(ctx context.Context) (walletSnap, error) {
 	if r.ChainID != w.cfg.ChainID {
 		return walletSnap{}, fmt.Errorf("the RPC node reports chain id %d, want %d", r.ChainID, w.cfg.ChainID)
 	}
-	n, ok := x402.NanosFromAtomic(r.USDC)
-	if !ok || r.Wei == nil || r.Wei.Sign() < 0 {
+	if r.USDC == nil || r.USDC.Sign() < 0 || r.Wei == nil || r.Wei.Sign() < 0 {
 		return walletSnap{}, errors.New("a balance is out of range")
 	}
-	return walletSnap{USDC: n, USDCAtomic: r.USDC, Wei: r.Wei, AsOf: w.now().UTC()}, nil
+	n, sat := saturatingNanos(r.USDC)
+	return walletSnap{USDC: n, Saturated: sat, USDCAtomic: r.USDC, Wei: r.Wei, AsOf: w.now().UTC()}, nil
+}
+
+// saturatingNanos converts a non-negative USDC atomic balance to Nanos. A
+// balance above what Nanos (int64) holds, about 9.2 billion USDC, is clamped
+// to the largest Nanos and reported as saturated, never wrapped: a wrapped
+// value would be negative and raise a false low_balance alert. balanceOf is
+// a uint256, so such a balance is possible on chain.
+func saturatingNanos(atomic *big.Int) (money.Nanos, bool) {
+	if n, ok := x402.NanosFromAtomic(atomic); ok {
+		return n, false
+	}
+	return money.Nanos(math.MaxInt64), true
 }
 
 // lowReasons are why the balances are low, empty when they are not.
@@ -312,7 +326,8 @@ type walletView struct {
 	Network    string    `json:"network"` // CAIP-2
 	Asset      string    `json:"asset"`   // CAIP-19 of the USDC token
 	USDC       usd       `json:"usdc"`
-	USDCAtomic string    `json:"usdc_atomic"` // the raw balance, 6 decimals
+	USDCAtomic string    `json:"usdc_atomic"`    // the raw balance, 6 decimals; exact even when usdc is saturated
+	Saturated  bool      `json:"usdc_saturated"` // usdc is clamped to the largest nanos value
 	GasWei     string    `json:"gas_wei"`
 	GasETH     string    `json:"gas_eth"`
 	AsOf       time.Time `json:"as_of"`
@@ -329,7 +344,7 @@ func (w *walletReader) view(s walletSnap, stale bool) walletView {
 	}
 	return walletView{Address: w.cfg.Address.Hex(), Network: w.network(),
 		Asset: w.network() + "/erc20:" + strings.ToLower(w.cfg.USDC.Hex()),
-		USDC:  dollars(int64(s.USDC)), USDCAtomic: s.USDCAtomic.String(),
+		USDC:  dollars(int64(s.USDC)), USDCAtomic: s.USDCAtomic.String(), Saturated: s.Saturated,
 		GasWei: s.Wei.String(), GasETH: ether(s.Wei), AsOf: s.AsOf, Stale: stale, Low: low}
 }
 
