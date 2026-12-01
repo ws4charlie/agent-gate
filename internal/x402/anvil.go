@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/big"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -187,12 +189,34 @@ func (n *Node) NewChain(ctx context.Context) (*EthChain, error) {
 // would refuse an authorization whose validAfter is later than it ("not yet
 // valid"), though the transaction itself, mined at the node's time, is
 // valid. Real chains make blocks every few seconds; the simulated chain does
-// the same thing with syncClock. A failure here leaves the simulation to
-// report what it finds.
+// the same thing with syncClock. A failure here is logged at debug level and
+// leaves the simulation to report what it finds.
 func (n *Node) mineNow() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_ = n.RPC.CallContext(ctx, nil, "evm_mine")
+	if err := n.RPC.CallContext(ctx, nil, "evm_mine"); err != nil {
+		slog.Debug("anvil: evm_mine before settlement failed", "err", redactRPCErr(err))
+	}
+}
+
+// redactRPCErr describes an RPC error without the node's URL: a transport
+// error (*url.Error) names the URL, and a provider's URL carries its key.
+// Only the operation, the error types and a JSON-RPC error's code and message
+// (the node's own answer) are kept.
+func redactRPCErr(err error) string {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return fmt.Sprintf("%s: %T", ue.Op, ue.Err)
+	}
+	var he rpc.HTTPError
+	if errors.As(err, &he) {
+		return fmt.Sprintf("http status %d", he.StatusCode)
+	}
+	var re rpc.Error
+	if errors.As(err, &re) {
+		return fmt.Sprintf("rpc error %d: %s", re.ErrorCode(), re.Error())
+	}
+	return fmt.Sprintf("%T", err)
 }
 
 // DeployMockUSDC deploys the mock token (EIP-712 domain "USDC" / "2", the real

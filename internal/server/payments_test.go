@@ -212,12 +212,32 @@ func (p *payEnv) chainBal(who common.Address) int64 {
 	return b.Int64()
 }
 
-func (p *payEnv) head() uint64 {
-	h, err := p.sim.Chain.Client.HeaderByNumber(context.Background(), nil)
+// chainState is what a payment that "sends nothing" must leave unchanged:
+// the payee's token balance and the facilitator's nonce (pending, so a sent
+// but unmined transaction counts). The head number is no signal: the chain
+// may mine a block before a settlement is even simulated.
+type chainState struct {
+	payee int64
+	nonce uint64
+}
+
+func (p *payEnv) onChain() chainState {
+	n, err := p.sim.Chain.Client.PendingNonceAt(context.Background(), crypto.PubkeyToAddress(p.sim.Chain.Facilitator.PublicKey))
 	if err != nil {
 		p.t.Fatal(err)
 	}
-	return h.Number.Uint64()
+	return chainState{payee: p.chainBal(p.payTo), nonce: n}
+}
+
+// unpaid is onChain for a test whose payee has never been paid: it asserts the
+// payee starts at 0, so a pre-funded payee cannot hide a send.
+func (p *payEnv) unpaid() chainState {
+	p.t.Helper()
+	s := p.onChain()
+	if s.payee != 0 {
+		p.t.Fatalf("payee starts at %d, want 0", s.payee)
+	}
+	return s
 }
 
 func (p *env) entryKinds() []string {
@@ -301,7 +321,7 @@ func TestPaymentSettles(t *testing.T) {
 // leaves a ledger trail (hold, release) and an audit row.
 func TestRefusedPaymentNeverSigns(t *testing.T) {
 	p := newPayEnv(t)
-	before := p.head()
+	before := p.unpaid()
 	code, m, rid := p.pay("premium", "pay-refuse")
 	if code != 429 { // budget_daily: not now, as opposed to a scope refusal (403)
 		t.Fatalf("%d %v", code, m)
@@ -309,7 +329,7 @@ func TestRefusedPaymentNeverSigns(t *testing.T) {
 	if p.w.SignCount() != 0 {
 		t.Fatalf("signer ran %d times", p.w.SignCount())
 	}
-	if p.head() != before || p.chainBal(p.payTo) != 0 {
+	if p.onChain() != before {
 		t.Fatal("a transaction reached the chain")
 	}
 	if got := strings.Join(p.entryKinds(), ","); got != "hold,release" {
@@ -661,12 +681,12 @@ func TestPayeeOutsideScopeNeverSigns(t *testing.T) {
 		s.Payees = []string{"0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"}
 		s.DailyBudget = policy.Limit(usd)
 	})
-	before := p.head()
+	before := p.unpaid()
 	code, m, rid := p.pay("echo", "scope-1")
 	if code != 403 || !strings.Contains(string(mustJSON(m)), "scope_payee") {
 		t.Fatalf("%d %v", code, m)
 	}
-	if p.w.SignCount() != 0 || p.head() != before {
+	if p.w.SignCount() != 0 || p.onChain() != before {
 		t.Fatal("a refused payment reached signing or the chain")
 	}
 	if row := p.auditRowID(rid); row.Status != server.StatusPolicyDenied || row.Err != "scope_payee" || row.HoldID == "" {
@@ -805,9 +825,9 @@ func TestKilledAgentCannotPay(t *testing.T) {
 	if _, err := p.pool.Exec(context.Background(), `UPDATE agents SET status='killed' WHERE account_id=$1`, p.acct); err != nil {
 		t.Fatal(err)
 	}
-	signs, before := p.w.SignCount(), p.head()
+	signs, before := p.w.SignCount(), p.onChain()
 	code, m, _ := p.pay("echo", "k-2")
-	if code != 403 || !strings.Contains(string(mustJSON(m)), "agent_killed") || p.w.SignCount() != signs || p.head() != before {
+	if code != 403 || !strings.Contains(string(mustJSON(m)), "agent_killed") || p.w.SignCount() != signs || p.onChain() != before {
 		t.Fatalf("%d %v", code, m)
 	}
 	p.noActiveHolds()
