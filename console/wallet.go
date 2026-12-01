@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ws4charlie/agent-gate/internal/money"
+	"github.com/ws4charlie/agent-gate/internal/x402"
 )
 
 // The wallet tile shows the USDC the gateway's wallet holds on chain, read
@@ -19,10 +19,13 @@ import (
 // never loads the private key.
 
 type walletView struct {
-	Address string    `json:"address"`
-	USDC    string    `json:"usdc,omitempty"`
-	Error   string    `json:"error,omitempty"`
-	At      time.Time `json:"at"`
+	Address string `json:"address"`
+	USDC    string `json:"usdc,omitempty"`
+	// Saturated: the balance is above what the API's money type holds (about
+	// 9.2 billion USDC); USDC shows that largest value, as /console/v1/wallet does.
+	Saturated bool      `json:"usdc_saturated,omitempty"`
+	Error     string    `json:"error,omitempty"`
+	At        time.Time `json:"at"`
 }
 
 var walletCache struct {
@@ -41,19 +44,19 @@ func (s *Server) wallet(ctx context.Context) *walletView {
 	v := &walletView{Address: s.cfg.WalletAddress, At: time.Now().UTC()}
 	if s.cfg.RPCURL == "" || s.cfg.USDC == "" {
 		v.Error = "no RPC URL or USDC contract configured"
-	} else if n, err := s.usdcBalance(ctx); err != nil {
+	} else if n, sat, err := s.usdcBalance(ctx); err != nil {
 		v.Error = err.Error()
 	} else {
-		v.USDC = n
+		v.USDC, v.Saturated = n, sat
 	}
 	walletCache.v = v
 	return v
 }
 
-func (s *Server) usdcBalance(ctx context.Context) (string, error) {
+func (s *Server) usdcBalance(ctx context.Context) (string, bool, error) {
 	addr := strings.ToLower(strings.TrimPrefix(s.cfg.WalletAddress, "0x"))
 	if !payeeRe.MatchString("0x" + addr) {
-		return "", fmt.Errorf("wallet address is not a 0x address")
+		return "", false, fmt.Errorf("wallet address is not a 0x address")
 	}
 	data := "0x70a08231" + strings.Repeat("0", 24) + addr // balanceOf(address)
 	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "eth_call",
@@ -62,12 +65,12 @@ func (s *Server) usdcBalance(ctx context.Context) (string, error) {
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.cfg.RPCURL, bytes.NewReader(body))
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("rpc: %s", redactURL(err.Error(), s.cfg.RPCURL))
+		return "", false, fmt.Errorf("rpc: %s", redactURL(err.Error(), s.cfg.RPCURL))
 	}
 	defer resp.Body.Close()
 	var out struct {
@@ -77,21 +80,17 @@ func (s *Server) usdcBalance(ctx context.Context) (string, error) {
 		} `json:"error"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return "", fmt.Errorf("rpc: bad answer (HTTP %d)", resp.StatusCode)
+		return "", false, fmt.Errorf("rpc: bad answer (HTTP %d)", resp.StatusCode)
 	}
 	if out.Error != nil {
-		return "", fmt.Errorf("rpc: %s", out.Error.Message)
+		return "", false, fmt.Errorf("rpc: %s", out.Error.Message)
 	}
 	n, ok := new(big.Int).SetString(strings.TrimPrefix(out.Result, "0x"), 16)
 	if !ok {
-		return "", fmt.Errorf("rpc: bad balance %q", out.Result)
+		return "", false, fmt.Errorf("rpc: bad balance %q", out.Result)
 	}
-	// USDC has 6 decimals; a nano is 1e-9 USD.
-	nanos := new(big.Int).Mul(n, big.NewInt(1000))
-	if !nanos.IsInt64() {
-		return "", fmt.Errorf("balance too large")
-	}
-	return money.Nanos(nanos.Int64()).String(), nil
+	nanos, sat := x402.SaturatingNanosFromAtomic(n)
+	return nanos.String(), sat, nil
 }
 
 // redactURL keeps an RPC URL, which often carries an API key, out of errors.

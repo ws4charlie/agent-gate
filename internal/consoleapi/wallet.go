@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"math"
 	"math/big"
 	"net/http"
 	"net/url"
@@ -278,20 +277,8 @@ func (w *walletReader) readOnce(ctx context.Context) (walletSnap, error) {
 	if r.USDC == nil || r.USDC.Sign() < 0 || r.Wei == nil || r.Wei.Sign() < 0 {
 		return walletSnap{}, errors.New("a balance is out of range")
 	}
-	n, sat := saturatingNanos(r.USDC)
+	n, sat := x402.SaturatingNanosFromAtomic(r.USDC)
 	return walletSnap{USDC: n, Saturated: sat, USDCAtomic: r.USDC, Wei: r.Wei, AsOf: w.now().UTC()}, nil
-}
-
-// saturatingNanos converts a non-negative USDC atomic balance to Nanos. A
-// balance above what Nanos (int64) holds, about 9.2 billion USDC, is clamped
-// to the largest Nanos and reported as saturated, never wrapped: a wrapped
-// value would be negative and raise a false low_balance alert. balanceOf is
-// a uint256, so such a balance is possible on chain.
-func saturatingNanos(atomic *big.Int) (money.Nanos, bool) {
-	if n, ok := x402.NanosFromAtomic(atomic); ok {
-		return n, false
-	}
-	return money.Nanos(math.MaxInt64), true
 }
 
 // lowReasons are why the balances are low, empty when they are not.
