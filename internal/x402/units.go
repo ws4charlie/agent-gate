@@ -17,3 +17,19 @@ func NanosFromAtomic(a *big.Int) (money.Nanos, bool) {
 	}
 	return money.Nanos(a.Int64()) * nanosPerAtomic, true
 }
+
+// SaturatingNanosFromAtomic converts a non-negative USDC atomic balance to
+// Nanos for display. A balance above what Nanos (int64) holds, about 9.2
+// billion USDC, is clamped to the largest Nanos and reported as saturated,
+// never wrapped: a wrapped value is negative. balanceOf is a uint256, so such
+// a balance is possible on chain. nil or negative: 0, not saturated (callers
+// refuse those first).
+func SaturatingNanosFromAtomic(a *big.Int) (n money.Nanos, saturated bool) {
+	if a == nil || a.Sign() < 0 {
+		return 0, false
+	}
+	if n, ok := NanosFromAtomic(a); ok {
+		return n, false
+	}
+	return money.Nanos(math.MaxInt64), true
+}

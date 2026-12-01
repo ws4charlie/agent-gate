@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"math"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -510,5 +511,59 @@ func TestWalletTenantsMustBeKnown(t *testing.T) {
 	}
 	if _, err := New(Config{Verifier: ver, Tenants: testTenants, WalletTenants: []string{"acme", "globex"}}, nil, nil); err != nil {
 		t.Error(err)
+	}
+}
+
+// G5b: a USDC balance above what Nanos holds is clamped and flagged, never
+// wrapped (a wrapped value is negative and would raise a false low_balance);
+// usdc_atomic stays exact. The gas balance is a decimal string at any size.
+func TestWalletHugeBalancesSaturate(t *testing.T) {
+	maxAtomic := big.NewInt(math.MaxInt64 / 1000) // the largest balance Nanos holds exactly
+	uint256Max := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 256), big.NewInt(1))
+	for _, c := range []struct {
+		name      string
+		usdc, wei *big.Int
+		nanos     int64
+		sat       bool
+		low       bool
+	}{
+		{"zero", big.NewInt(0), big.NewInt(0), 0, false, true},
+		{"max int64 nanos", maxAtomic, big.NewInt(1e15), maxAtomic.Int64() * 1000, false, false},
+		{"one over", new(big.Int).Add(maxAtomic, big.NewInt(1)), big.NewInt(1e15), math.MaxInt64, true, false},
+		{"past int64 atomic", new(big.Int).Lsh(big.NewInt(1), 64), big.NewInt(1e15), math.MaxInt64, true, false},
+		{"2^256-1 both", uint256Max, uint256Max, math.MaxInt64, true, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			stub := newRPCStub(t, "/v2/sekret-provider-key")
+			stub.set(func(s *rpcStub) { s.usdc, s.wei = c.usdc, c.wei })
+			w, _, _ := newTestReader(t, stub)
+			snap, stale, err := w.get(context.Background())
+			if err != nil || stale {
+				t.Fatalf("get: %v, stale %v", err, stale)
+			}
+			v := w.view(snap, false)
+			if v.USDC.Nanos != c.nanos || v.USDC.Nanos < 0 || v.Saturated != c.sat || v.USDCAtomic != c.usdc.String() || v.GasWei != c.wei.String() {
+				t.Errorf("view %+v", v)
+			}
+			if got := len(v.Low) > 0; got != c.low {
+				t.Errorf("low %v, want %v: %v", got, c.low, v.Low)
+			}
+		})
+	}
+}
+
+// Gas is 18 decimals: the largest uint256 wei still prints exactly.
+func TestEtherEighteenDecimals(t *testing.T) {
+	uint256Max := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 256), big.NewInt(1))
+	want := "115792089237316195423570985008687907853269984665640564039457.584007913129639935"
+	if got := ether(uint256Max); got != want {
+		t.Errorf("ether(2^256-1) = %s, want %s", got, want)
+	}
+	if got := ether(big.NewInt(1)); got != "0.000000000000000001" {
+		t.Errorf("ether(1 wei) = %s", got)
+	}
+	back, err := ParseEther(want)
+	if err != nil || back.Cmp(uint256Max) != 0 {
+		t.Errorf("round trip: %v %v", back, err)
 	}
 }

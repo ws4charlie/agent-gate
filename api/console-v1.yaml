@@ -760,13 +760,16 @@ components:
         last: {type: string, format: date-time}
     Wallet:
       type: object
-      required: [address, network, asset, usdc, usdc_atomic, gas_wei, gas_eth, as_of, stale, low]
+      required: [address, network, asset, usdc, usdc_atomic, usdc_saturated, gas_wei, gas_eth, as_of, stale, low]
       properties:
         address: {type: string, description: The wallet's 0x address (checksummed).}
         network: {type: string, description: "CAIP-2, e.g. eip155:84532."}
         asset: {type: string, description: "The USDC token Gate pays with, CAIP-19: eip155:<chain id>/erc20:<0x contract, lowercase>."}
-        usdc: {$ref: "#/components/schemas/USD"}
-        usdc_atomic: {type: string, description: The USDC balance in atomic units (6 decimals), a decimal integer.}
+        usdc:
+          $ref: "#/components/schemas/USD"
+          description: The USDC balance. Above what nanos (int64) holds, about 9.2 billion USDC, it is clamped to the largest int64 and usdc_saturated is true.
+        usdc_atomic: {type: string, description: "The USDC balance in atomic units (6 decimals), a decimal integer; exact for any balance, saturated or not."}
+        usdc_saturated: {type: boolean, description: "usdc is clamped (the balance is at least its value); read usdc_atomic for the exact amount."}
         gas_wei: {type: string, description: The native (gas) balance in wei, a decimal integer.}
         gas_eth: {type: string, description: "The same in ETH, e.g. 0.002."}
         as_of: {type: string, format: date-time, description: When the shown values were read from the chain.}
