@@ -136,7 +136,7 @@ func TestAnvilConsoleAllowReleasesThePayment(t *testing.T) {
 func TestAnvilConsoleDenyReleasesTheHold(t *testing.T) {
 	r := newRig(t)
 	r.setScope(func(s *policy.Scope) { s.ApprovalThreshold = policy.Limit(usd / 200) })
-	before := r.head()
+	before := r.unpaid()
 	_, m := r.pay("echo", "appr-deny")
 	id, _ := m["approval_id"].(string)
 	c := newConsole(t, dbURL(r.pool), r.acct)
@@ -149,7 +149,7 @@ func TestAnvilConsoleDenyReleasesTheHold(t *testing.T) {
 	if code, m := r.pay("echo", "appr-deny"); code != http.StatusForbidden || !strings.Contains(fmt.Sprint(m), "approval_denied") {
 		t.Fatalf("replay after deny: %d %v", code, m)
 	}
-	if r.qv.Signs() != 0 || r.vs.Attempts() != 0 || len(r.qv.Bodies()) != 0 || r.head() != before {
+	if r.qv.Signs() != 0 || r.vs.Attempts() != 0 || len(r.qv.Bodies()) != 0 || r.onChain() != before {
 		t.Fatal("Vault was asked or something reached the node")
 	}
 	r.noActiveHolds()
