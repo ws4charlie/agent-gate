@@ -8,7 +8,7 @@
 
 ## 一笔付款怎么走
 
-1. 智能体调用 `POST /v1/bank/payments`，body 为 `{recipient_id, amount_usd, idempotency_key, memo, method, purpose}`。金额精确到分。`method` 为 `ach`（默认）或 `wire`，其他值返回 `400`。
+1. 智能体调用 `POST /v1/bank/payments`，body 为 `{recipient_id, amount_usd, idempotency_key, memo, method, purpose, duplicate_override}`。金额精确到分。`method` 为 `ach`（默认）或 `wire`，其他值返回 `400`。
 2. Gate 像对待其他付款一样做决定：工具为 `mercury/<method>`，网络为 `<method>`，收款方是收款方 id。智能体的收款方白名单里放 Mercury 的收款方 id。开启登记册检查时，每种方式的工具（`mercury/ach`、`mercury/wire`）各自需要已批准的登记项。收款方白名单、策略规则和预算对每种方式的作用完全相同。
    - 被拒：返回 `403`（预算类为 `429`），带规则名，写一条审计，不会向 Mercury 发任何东西。
    - 超过审批阈值：返回 `202 approval_required`。Gate 的真人运行 `agentgate approve allow <id> --by <name>`，智能体用同样的请求重试，付款就会提交。
@@ -86,7 +86,14 @@ token 不会被记录或保存。它应当是只能“请求付款”、不能�
 
 同一账户、同一收款方、同一金额、同一方式，24 小时内 Mercury 会拦截，换幂等键也拦。在申请路径（Gate 用的就是这条）上，检查发生在创建申请的时候，审批通过时不再复查。Mercury 会以 4xx 拒绝，Gate 记为 `bank_refused`（付款结束为 `failed`，冻结释放）。
 
-确有意的重复付款可以用 Mercury 的 `duplicateCheckOverride` 跳过检查。Gate 只会在经过自己的审批、并留下审计记录时才允许。这一步即将到来，目前尚未实现。每周给同一收款方付同样金额不在 24 小时窗口内，不需要任何处理。
+确有意的重复付款可以用 Mercury 的 `duplicateCheckOverride` 跳过检查。要用它，发送 `duplicate_override: true`。规则如下：
+
+- 带覆盖的付款一律要等 Gate 的真人批准，不论金额多少、是否超过审批阈值。智能体不能自己批准。Gate 的决定记录写 `duplicate_override`，另有一行记录这次批准。
+- 覆盖是付款的一部分。没带覆盖时给出的批准，不能用来提交带覆盖的付款，反过来也一样。同一个键换了覆盖值，返回 `409`。
+- 只有在提交已批准的付款时，Gate 才把 `duplicateCheckOverride` 发给 Mercury。
+- 付款链上的每个事件都带 `duplicate_override: true` 和 Gate 审批人。`agentgate bank list` 和 `show` 也会显示。
+
+每周给同一收款方付同样金额不在窗口内，不需要覆盖。
 
 ## 沙盒里看到的
 

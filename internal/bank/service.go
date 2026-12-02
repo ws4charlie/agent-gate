@@ -264,7 +264,7 @@ func (s *Service) Move(ctx context.Context, p Payment, to State, actor string, d
 // error leaves the payment as it is: the poller submits again with the same
 // key, which the bank collapses, so a lost answer never pays twice.
 func (s *Service) Submit(ctx context.Context, p Payment) (Payment, error) {
-	req, err := s.Rail.RequestSend(ctx, SendReq{Method: p.Method, Purpose: p.Purpose, RecipientID: p.RecipientID, Cents: p.Cents(), IdempotencyKey: "ag-" + p.ID, Note: p.Memo})
+	req, err := s.Rail.RequestSend(ctx, SendReq{Method: p.Method, Purpose: p.Purpose, DuplicateOverride: p.DuplicateOverride, RecipientID: p.RecipientID, Cents: p.Cents(), IdempotencyKey: "ag-" + p.ID, Note: p.Memo})
 	if errors.Is(err, ErrRejected) {
 		np, merr := s.Move(ctx, p, Failed, "mercury", map[string]any{"error": err.Error()}, Change{Rule: "bank_refused"})
 		if merr != nil {

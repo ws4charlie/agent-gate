@@ -33,6 +33,10 @@ const (
 	BankNetwork = "ach"
 )
 
+// RuleDuplicateOverride is the rule of a payment that asks to skip the bank's
+// duplicate guard: it always waits for a Gate human, below any threshold.
+const RuleDuplicateOverride = "duplicate_override"
+
 // Audit status of a request that filed a payment at the bank.
 const StatusBankSubmitted = "bank_submitted"
 
@@ -44,6 +48,9 @@ type bankReq struct {
 	// Method is "ach" (the default) or "wire". A wire needs Purpose.
 	Method  string        `json:"method"`
 	Purpose *bank.Purpose `json:"purpose"`
+	// DuplicateOverride asks Mercury to skip its 24-hour same-payment guard for
+	// a deliberate repeat. It always needs a Gate human's approval.
+	DuplicateOverride bool `json:"duplicate_override"`
 }
 
 func bankView(p bank.Payment, replay bool) map[string]any {
@@ -51,6 +58,9 @@ func bankView(p bank.Payment, replay bool) map[string]any {
 		"method": string(p.Method.Norm())}
 	if !p.Purpose.IsZero() {
 		v["purpose"] = p.Purpose
+	}
+	if p.DuplicateOverride {
+		v["duplicate_override"] = true
 	}
 	if p.RequestID != "" {
 		v["mercury_request_id"] = p.RequestID
@@ -165,10 +175,17 @@ func (c *call) bankPay() {
 		return
 	}
 	in.RecipientID = strings.TrimSpace(in.RecipientID)
-	fp := approval.Fingerprint("bank", method.Network(), strings.ToLower(in.RecipientID), itoa(int64(amount)), task, in.Memo)
-	if !purpose.IsZero() { // ACH has none, so its fingerprint is what it always was
-		fp = approval.Fingerprint("bank", method.Network(), strings.ToLower(in.RecipientID), itoa(int64(amount)), task, in.Memo, purpose.Category, purpose.AdditionalInfo)
+	// The override is part of the payment's identity: an approval given without it cannot
+	// be used to file with it, and the other way round. A payment without it keeps the
+	// fingerprint it always had.
+	parts := []string{"bank", method.Network(), strings.ToLower(in.RecipientID), itoa(int64(amount)), task, in.Memo}
+	if !purpose.IsZero() {
+		parts = append(parts, purpose.Category, purpose.AdditionalInfo)
 	}
+	if in.DuplicateOverride {
+		parts = append(parts, "duplicate_override")
+	}
+	fp := approval.Fingerprint(parts...)
 
 	// Claim the key first. The payment row is the claim: it exists before any
 	// money is held, so a second request with the same key finds it and never
@@ -177,7 +194,7 @@ func (c *call) bankPay() {
 	actor := "agent:" + agent.ID
 	row, created := bank.Payment{}, false
 	base := bank.Payment{AccountID: acct, AgentID: agent.ID, IdemKey: idem, Fingerprint: fp, RecipientID: in.RecipientID,
-		Amount: amount, Memo: in.Memo, TaskID: task, State: bank.Received, Env: b.Env, Method: method, Purpose: purpose}
+		Amount: amount, Memo: in.Memo, TaskID: task, State: bank.Received, Env: b.Env, Method: method, Purpose: purpose, DuplicateOverride: in.DuplicateOverride}
 	if p, err := b.Store.ByIdem(c.ctx, acct, agent.ID, idem); err == nil {
 		row = p
 	} else if errors.Is(err, pgx.ErrNoRows) {
@@ -195,11 +212,11 @@ func (c *call) bankPay() {
 	}
 	if !created { // a key that was used before: the stored answer, never a second payment
 		switch {
-		case row.Method.Norm() != method || row.Purpose != purpose:
-			// The key is one payment: the same key for another method or purpose is
-			// a conflict, never a second payment.
+		case row.Method.Norm() != method || row.Purpose != purpose || row.DuplicateOverride != in.DuplicateOverride:
+			// The key is one payment: the same key for another method, purpose or
+			// duplicate_override is a conflict, never a second payment.
 			c.fail(http.StatusConflict, audit.StatusIdempotencyConflict, "idempotency_method_conflict",
-				"idempotency_key was used for a payment with another method or purpose", map[string]any{"payment_id": row.ID})
+				"idempotency_key was used for a payment with another method, purpose or duplicate_override", map[string]any{"payment_id": row.ID})
 			return
 		case row.Fingerprint != fp:
 			c.fail(http.StatusUnprocessableEntity, audit.StatusIdempotencyConflict, "idempotency_conflict", "idempotency_key was used for a different payment",
@@ -288,8 +305,18 @@ func (c *call) bankPay() {
 		end(bank.Failed, "policy_unavailable", nil)
 		return
 	}
+	if in.DuplicateOverride && d.Verdict == policy.Allow && !approved {
+		// A deliberate repeat always needs a Gate human, whatever the amount and the
+		// threshold. The engine allowed it; the decision is changed here, and the row says so.
+		d = policy.Decision{Verdict: policy.RequireApproval, Rule: RuleDuplicateOverride,
+			Reason: "duplicate_override: a deliberate repeat payment needs a Gate human, whatever the amount"}
+		c.logDecision(preq, d, approvalID)
+	}
 	facts := map[string]any{"request_id": c.ev.RequestID, "amount_usd": amount.String(), "recipient_id": in.RecipientID,
 		"verdict": string(d.Verdict), "rule": d.Rule, "approval_id": approvalID}
+	if in.DuplicateOverride {
+		facts["duplicate_override"] = true
+	}
 	switch d.Verdict {
 	case policy.Deny:
 		c.release(hold, "policy: "+d.Rule)
@@ -334,6 +361,10 @@ func (c *call) bankPay() {
 		}
 		facts["approved_by"] = by
 		who = "gate-approver:" + by
+		if in.DuplicateOverride { // the audit row of the approval that lets the override through
+			c.logDecision(preq, policy.Decision{Verdict: policy.Allow, Rule: RuleDuplicateOverride,
+				Reason: "duplicate_override approved by " + by}, approvalID)
+		}
 	}
 	p, err := b.Move(dctx, row, bank.AwaitingBankApproval, who, facts, bank.Change{Rule: d.Rule})
 	if err != nil {

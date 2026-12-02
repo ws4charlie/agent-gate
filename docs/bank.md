@@ -12,7 +12,7 @@ The bank is Mercury, **sandbox only** (fake money). The rail is off unless you t
 agent asks -> Gate policy -> Gate human (above the threshold) -> request at Mercury -> Mercury human approves -> sent -> settled
 ```
 
-1. The agent calls `POST /v1/bank/payments` with `{recipient_id, amount_usd, idempotency_key, memo, method, purpose}`. The amount is whole cents. `method` is `ach` (the default) or `wire`; anything else is `400`.
+1. The agent calls `POST /v1/bank/payments` with `{recipient_id, amount_usd, idempotency_key, memo, method, purpose, duplicate_override}`. The amount is whole cents. `method` is `ach` (the default) or `wire`; anything else is `400`.
 2. Gate decides like any other payment, with tool `mercury/<method>`, network `<method>` and the recipient id as the payee. The agent's payee allowlist holds Mercury recipient ids. With the registry check on, each method's tool (`mercury/ach`, `mercury/wire`) needs its own approved registry entry. The allowlist, policy rules and budgets apply to every method the same way.
    - Refused: `403` (or `429` for a budget) with the rule, an audit row, nothing sent to Mercury.
    - Above the approval threshold: `202 approval_required`. A Gate human runs `agentgate approve allow <id> --by <name>`; the agent repeats the same request and the payment is filed.
@@ -90,7 +90,14 @@ The token is never logged or stored. It should be a Mercury token that can reque
 
 Mercury blocks a payment when the same account sent the same amount to the same recipient by the same method in the last 24 hours. A new idempotency key does not get around it. On the request path (what Gate uses) the check runs when the request is created, not when it is approved. Mercury refuses it with a 4xx, which Gate records as `bank_refused` (the payment ends `failed` and the hold is freed).
 
-A deliberate repeat skips the check with Mercury's `duplicateCheckOverride`. Gate will allow that only through its own approval and with an audit record. This is coming and is not built yet. A weekly payment of the same amount is outside the window and needs nothing.
+A deliberate repeat skips the check with Mercury's `duplicateCheckOverride`. Gate will allow that only through its own approval and with an audit record. To ask for it, send `duplicate_override: true`. It works like this:
+
+- A payment with the override always waits for a Gate human, whatever the amount and the approval threshold. The agent cannot approve it. Gate's decision row says `duplicate_override`, and a second row records the approval.
+- The override is part of the payment. An approval given without it cannot file a payment with it, and the other way round. The same key with another override value is `409`.
+- Gate sends `duplicateCheckOverride` to Mercury only when it files the approved payment.
+- Every event in the payment's chain shows `duplicate_override: true`, with the Gate approver. `agentgate bank list` and `show` show it too.
+
+A weekly payment of the same amount is outside the window and needs no override.
 
 ## What the sandbox showed
 

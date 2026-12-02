@@ -158,9 +158,12 @@ type SendReq struct {
 	// Method is how to pay; empty means ACH.
 	Method Method
 	// Purpose is required by methods that need one (a wire).
-	Purpose     Purpose
-	RecipientID string
-	Cents       int64
+	Purpose Purpose
+	// DuplicateOverride sets Mercury's duplicateCheckOverride: the bank's 24-hour
+	// same-payment guard is skipped. Only an approved payment may carry it.
+	DuplicateOverride bool
+	RecipientID       string
+	Cents             int64
 	// IdempotencyKey is passed through: the bank collapses a repeat of the same
 	// key into one request, so a retry after a lost answer cannot pay twice.
 	IdempotencyKey string
