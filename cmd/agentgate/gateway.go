@@ -129,6 +129,7 @@ func serve(ctx context.Context, args []string, stdout io.Writer) error {
 	cedarEnforce := c.fs.Bool("cedar-enforce", envBool("AG_CEDAR_ENFORCE"), "let Cedar decide, record the Go engine beside it, and deny when Cedar fails; needs --cedar-policies (default $AG_CEDAR_ENFORCE)")
 	spiffeID := c.fs.String("spiffe-id", os.Getenv("AG_SPIFFE_ID"), "the SPIFFE ID of the gateway's own SVID, when the Workload API returns several (default $AG_SPIFFE_ID; empty: the first one)")
 	mf := addMercuryFlags(c)
+	cf := addCardFlags(c)
 	reconcileEvery := c.fs.Duration("reconcile-every", 30*time.Second, "background reconcile interval")
 	logFormat := c.fs.String("log-format", envOr("AG_LOG_FORMAT", "text"), "log format on stderr: text or json (default $AG_LOG_FORMAT, text)")
 	if err := refuseRetiredEnv(); err != nil { // before anything else: an old deployment fails loudly
@@ -199,6 +200,17 @@ func serve(ctx context.Context, args []string, stdout io.Writer) error {
 			log.Warn("mercury bank rail on (NOT the sandbox)", "poll", *mf.poll)
 		}
 	}
+	if *cf.on {
+		if err := cardsProductionGuard(*cf.baseURL); err != nil {
+			return fmt.Errorf("--cards: %w", err)
+		}
+		cs, _, err := newCardService(*cf.baseURL, *cf.account, pool, led, srv.Agents, log)
+		if err != nil {
+			return err
+		}
+		srv.Cards = cs
+		log.Info("mercury card side on", "env", cs.Env, "reconcile", *cf.reconcileInterval)
+	}
 	if *cedarDir != "" {
 		eng, err := cedarpolicy.Load(*cedarDir)
 		if err != nil {
@@ -256,6 +268,9 @@ func serve(ctx context.Context, args []string, stdout io.Writer) error {
 	defer stop()
 	if srv.Bank != nil {
 		go srv.Bank.Run(ctx, *mf.poll) // restart-safe: everything it needs is in the database
+	}
+	if srv.Cards != nil {
+		go srv.Cards.Run(ctx, *cf.reconcileInterval) // restart-safe: everything it needs is in the database
 	}
 	go srv.WatchKills(ctx) // I12: cancel in-flight calls of killed or revoked agents
 	go func() {            // I6: close holds whose process died
