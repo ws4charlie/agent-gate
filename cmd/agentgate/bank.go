@@ -55,6 +55,14 @@ func newBankService(f mercuryFlags, pool *pgxpool.Pool, led *ledger.Postgres, ag
 	if bank.IsSandbox(*f.baseURL) {
 		env = "sandbox"
 	}
+	// Say at start whether real-time payments are possible on this account.
+	ectx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if ok, err := rail.CanSend(ectx, bank.MethodRTP); err != nil {
+		log.Warn("mercury rtp eligibility unknown; real-time payments are refused until it can be read", "err", err)
+	} else {
+		log.Info("mercury rtp eligibility", "can_send_real_time_payments", ok)
+	}
 	return &bank.Service{Env: env, Store: bank.NewStore(pool), Rail: rail, Ledger: led, Charges: ag, Approvals: q.Store, Log: log}, nil
 }
 
@@ -102,7 +110,7 @@ func bankCmd(ctx context.Context, args []string, stdout io.Writer) error {
 		tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
 		fmt.Fprintln(tw, "PAYMENT\tMETHOD\tSTATE\tAMOUNT\tRECIPIENT\tMERCURY REQUEST\tRULE\tCREATED\tOVERRIDE")
 		for _, p := range ps {
-			fmt.Fprintf(tw, "%s\t%s\t%s\t$%s\t%s\t%s\t%s\t%s\t%s\n", p.ID, p.Method.Norm(), p.State, p.Amount, p.RecipientID, p.RequestID, p.Rule, p.CreatedAt.UTC().Format(time.RFC3339), overrideMark(p))
+			fmt.Fprintf(tw, "%s\t%s\t%s\t$%s\t%s\t%s\t%s\t%s\t%s\n", p.ID, p.Method.Norm(), stateMark(p), p.Amount, p.RecipientID, p.RequestID, p.Rule, p.CreatedAt.UTC().Format(time.RFC3339), overrideMark(p))
 		}
 		return tw.Flush()
 	case "show":
@@ -115,6 +123,9 @@ func bankCmd(ctx context.Context, args []string, stdout io.Writer) error {
 			return err
 		}
 		purpose := ""
+		if p.SubmitUnconfirmed {
+			purpose += "submission unconfirmed: the bank gave no clear answer; the payment stays held and Gate asks the bank before anything is sent again\n"
+		}
 		if p.DuplicateOverride {
 			purpose = "override  duplicate_override (Mercury's 24-hour guard is skipped; filed only after a Gate approval)\n"
 		}
@@ -149,4 +160,12 @@ func overrideMark(p bank.Payment) string {
 		return "yes"
 	}
 	return "-"
+}
+
+// stateMark is the state, with a note when the bank has not confirmed the request.
+func stateMark(p bank.Payment) string {
+	if p.SubmitUnconfirmed {
+		return string(p.State) + "(unconfirmed)"
+	}
+	return string(p.State)
 }

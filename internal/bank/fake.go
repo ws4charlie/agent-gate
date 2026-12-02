@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 )
 
 // Fake is an in-memory Rail for tests. Nothing here talks to a network.
@@ -22,6 +23,36 @@ type Fake struct {
 	Reqs []SendReq
 	// SendErr, when set, is returned by RequestSend (ErrRejected or a transport error).
 	SendErr error
+	// LoseAnswers is how many of the next RequestSend calls reach the bank and create the
+	// request, but fail on the way back (a timeout after the bank has the request).
+	LoseAnswers int
+	// FindErr, when set, is returned by FindRequest. Finds counts its calls.
+	FindErr error
+	Finds   int
+	// NoRTP makes the account ineligible to send real-time payments.
+	NoRTP bool
+}
+
+// CanSend implements Eligibility.
+func (f *Fake) CanSend(_ context.Context, m Method) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return !(m == MethodRTP && f.NoRTP), nil
+}
+
+// FindRequest implements Finder, by the idempotency key the request was filed under.
+func (f *Fake) FindRequest(_ context.Context, r SendReq, _ time.Time) (*Request, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.Finds++
+	if f.FindErr != nil {
+		return nil, f.FindErr
+	}
+	if id, ok := f.byKey[r.IdempotencyKey]; ok {
+		c := *f.requests[id]
+		return &c, nil
+	}
+	return nil, nil
 }
 
 func NewFake() *Fake {
@@ -37,6 +68,10 @@ func (f *Fake) RequestSend(_ context.Context, r SendReq) (Request, error) {
 		return Request{}, f.SendErr
 	}
 	if id, ok := f.byKey[r.IdempotencyKey]; ok {
+		if f.LoseAnswers > 0 {
+			f.LoseAnswers--
+			return Request{}, context.DeadlineExceeded
+		}
 		return *f.requests[id], nil
 	}
 	f.n++
@@ -44,6 +79,10 @@ func (f *Fake) RequestSend(_ context.Context, r SendReq) (Request, error) {
 	f.byKey[r.IdempotencyKey] = id
 	f.requests[id] = &Request{ID: id, Status: ReqPending}
 	f.Sent++
+	if f.LoseAnswers > 0 {
+		f.LoseAnswers--
+		return Request{}, context.DeadlineExceeded
+	}
 	return *f.requests[id], nil
 }
 

@@ -201,6 +201,22 @@ func (c *call) bankPay() {
 	if p, err := b.Store.ByIdem(c.ctx, acct, agent.ID, idem); err == nil {
 		row = p
 	} else if errors.Is(err, pgx.ErrNoRows) {
+		// A new payment by a method the account may not be able to use is refused before
+		// anything exists: no claim, no hold, no call to the bank.
+		if method.NeedsEligibility() {
+			ok, eerr := b.CanSend(c.ctx, method)
+			switch {
+			case eerr != nil:
+				s.Log.Warn("bank eligibility", "method", string(method), "err", eerr)
+				c.fail(http.StatusServiceUnavailable, audit.StatusInternal, string(method)+"_eligibility_unknown",
+					"cannot tell yet whether the account can send by "+string(method)+"; retry shortly", nil)
+				return
+			case !ok:
+				c.fail(http.StatusForbidden, StatusPolicyDenied, string(method)+"_not_eligible",
+					"the paying account cannot send by "+string(method), map[string]any{"type": "policy_denied", "rule": string(method) + "_not_eligible"})
+				return
+			}
+		}
 		row, created, err = b.Store.Create(c.ctx, base, actor, map[string]any{"request_id": c.ev.RequestID,
 			"amount_usd": amount.String(), "recipient_id": in.RecipientID})
 		if err != nil {

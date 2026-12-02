@@ -26,7 +26,10 @@ type Payment struct {
 	// Purpose is set for the methods that need one.
 	Method Method
 	// DuplicateOverride: filed with Mercury's duplicateCheckOverride (needs a Gate approval).
-	DuplicateOverride    bool
+	DuplicateOverride bool
+	// SubmitUnconfirmed: the request to the bank got no clear answer, so it is not known
+	// whether the bank has it. The payment stays held until Gate has asked the bank.
+	SubmitUnconfirmed    bool
 	Purpose              Purpose
 	CreatedAt, UpdatedAt time.Time
 	SentAt               *time.Time
@@ -62,14 +65,14 @@ func (s *Store) SetClock(f func() time.Time) { s.now = f }
 func (s *Store) at() time.Time { return s.now().UTC().Truncate(time.Microsecond) }
 
 const cols = `id, account_id, agent_id, idem_key, fingerprint, recipient_id, amount_nanos, memo, task_id, state, rule,
-	hold_id, mercury_request_id, mercury_txn_id, created_at, updated_at, sent_at, bank_env, method, purpose_category, purpose_info, duplicate_override`
+	hold_id, mercury_request_id, mercury_txn_id, created_at, updated_at, sent_at, bank_env, method, purpose_category, purpose_info, duplicate_override, submit_unconfirmed`
 
 func scan(row pgx.Row) (Payment, error) {
 	var p Payment
 	var amt int64
 	var st, method string
 	err := row.Scan(&p.ID, &p.AccountID, &p.AgentID, &p.IdemKey, &p.Fingerprint, &p.RecipientID, &amt, &p.Memo, &p.TaskID, &st,
-		&p.Rule, &p.HoldID, &p.RequestID, &p.TxnID, &p.CreatedAt, &p.UpdatedAt, &p.SentAt, &p.Env, &method, &p.Purpose.Category, &p.Purpose.AdditionalInfo, &p.DuplicateOverride)
+		&p.Rule, &p.HoldID, &p.RequestID, &p.TxnID, &p.CreatedAt, &p.UpdatedAt, &p.SentAt, &p.Env, &method, &p.Purpose.Category, &p.Purpose.AdditionalInfo, &p.DuplicateOverride, &p.SubmitUnconfirmed)
 	p.Amount, p.State, p.Method = money.Nanos(amt), State(st), Method(method)
 	return p, err
 }
@@ -114,6 +117,9 @@ func writeEvent(ctx context.Context, tx pgx.Tx, p Payment, from, to State, actor
 	if strings.HasPrefix(string(to), "bank_") {
 		status = string(to)
 	}
+	if from == to && p.Rule == RuleRTPAlarm {
+		status = "bank_alarm" // not a success: a person must look
+	}
 	cost := int64(0)
 	if to == Sent && from != Sent {
 		cost = int64(p.Amount)
@@ -138,10 +144,10 @@ func (s *Store) Create(ctx context.Context, p Payment, actor string, detail map[
 		return Payment{}, false, err
 	}
 	defer tx.Rollback(ctx)
-	tag, err := tx.Exec(ctx, `INSERT INTO bank_payments (`+cols+`) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
+	tag, err := tx.Exec(ctx, `INSERT INTO bank_payments (`+cols+`) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
 		ON CONFLICT (account_id, agent_id, idem_key) DO NOTHING`,
 		p.ID, p.AccountID, p.AgentID, p.IdemKey, p.Fingerprint, p.RecipientID, int64(p.Amount), p.Memo, p.TaskID, string(p.State), p.Rule,
-		p.HoldID, p.RequestID, p.TxnID, p.CreatedAt, p.UpdatedAt, p.SentAt, p.Env, string(p.Method), p.Purpose.Category, p.Purpose.AdditionalInfo, p.DuplicateOverride)
+		p.HoldID, p.RequestID, p.TxnID, p.CreatedAt, p.UpdatedAt, p.SentAt, p.Env, string(p.Method), p.Purpose.Category, p.Purpose.AdditionalInfo, p.DuplicateOverride, p.SubmitUnconfirmed)
 	if err != nil {
 		return Payment{}, false, err
 	}
@@ -243,6 +249,8 @@ type Change struct {
 	RequestID string
 	TxnID     string
 	HoldID    string
+	// Unconfirmed, when set, sets or clears the payment's submit_unconfirmed flag.
+	Unconfirmed *bool
 }
 
 // Transition moves a payment to `to` and appends the event and the audit row
@@ -313,11 +321,14 @@ func (s *Store) apply(ctx context.Context, id string, to State, actor string, de
 	if ch.HoldID != "" {
 		p.HoldID = ch.HoldID
 	}
+	if ch.Unconfirmed != nil {
+		p.SubmitUnconfirmed = *ch.Unconfirmed
+	}
 	if to == Sent && p.SentAt == nil {
 		p.SentAt = &now
 	}
-	if _, err := tx.Exec(ctx, `UPDATE bank_payments SET state=$2, rule=$3, mercury_request_id=$4, mercury_txn_id=$5, updated_at=$6, sent_at=$7, hold_id=$8 WHERE id=$1`,
-		id, string(p.State), p.Rule, p.RequestID, p.TxnID, p.UpdatedAt, p.SentAt, p.HoldID); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE bank_payments SET state=$2, rule=$3, mercury_request_id=$4, mercury_txn_id=$5, updated_at=$6, sent_at=$7, hold_id=$8, submit_unconfirmed=$9 WHERE id=$1`,
+		id, string(p.State), p.Rule, p.RequestID, p.TxnID, p.UpdatedAt, p.SentAt, p.HoldID, p.SubmitUnconfirmed); err != nil {
 		return Payment{}, false, err
 	}
 	if err := writeEvent(ctx, tx, p, from, to, actor, js(stamped(p, detail)), now); err != nil {

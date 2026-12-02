@@ -62,6 +62,7 @@ type Method string
 const (
 	MethodACH  Method = "ach"
 	MethodWire Method = "wire" // Mercury's domesticWire
+	MethodRTP  Method = "rtp"  // Mercury's realTimePayment: instant and irrevocable
 )
 
 // methodInfo is what differs between methods.
@@ -71,11 +72,19 @@ type methodInfo struct {
 	ReturnWindow time.Duration
 	// NeedsPurpose: the bank requires a purpose on the request.
 	NeedsPurpose bool
+	// Irrevocable: the money cannot be called back once it is sent. A bad status after
+	// sent is then an alarm for a human, never a refund; and an ambiguous answer to the
+	// request is looked up at the bank before anything is sent again.
+	Irrevocable bool
+	// NeedsEligibility: the paying account must be eligible to send by this method.
+	NeedsEligibility bool
 }
 
 var methods = map[Method]methodInfo{
 	MethodACH:  {ReturnWindow: 5 * 24 * time.Hour}, // an ACH return can take five days
 	MethodWire: {NeedsPurpose: true},               // a wire is final once it posts
+	// RTP settles at once and cannot be undone. Its account must be one at Mercury's RTP bank.
+	MethodRTP: {Irrevocable: true, NeedsEligibility: true},
 }
 
 // ParseMethod reads a method as an agent writes it. Empty is ACH, the method
@@ -105,6 +114,12 @@ func (m Method) Network() string { return string(m.Norm()) }
 
 // NeedsPurpose reports whether a request by this method must carry a purpose.
 func (m Method) NeedsPurpose() bool { return methods[m.Norm()].NeedsPurpose }
+
+// Irrevocable reports whether a sent payment of this method cannot be called back.
+func (m Method) Irrevocable() bool { return methods[m.Norm()].Irrevocable }
+
+// NeedsEligibility reports whether the account must be eligible to send by this method.
+func (m Method) NeedsEligibility() bool { return methods[m.Norm()].NeedsEligibility }
 
 // ReturnWindow is how long Gate keeps watching a settled payment of this method.
 func (m Method) ReturnWindow() time.Duration { return methods[m.Norm()].ReturnWindow }
@@ -182,6 +197,24 @@ type Rail interface {
 	// TxnForRequest returns the transaction an approved request created, or
 	// nil when there is none yet.
 	TxnForRequest(ctx context.Context, requestID string) (*Txn, error)
+}
+
+// Finder is a Rail that can look a request up when the answer to RequestSend was
+// lost. It is used for an irrevocable method: before such a request is sent again,
+// Gate asks the bank whether the first one arrived.
+type Finder interface {
+	// FindRequest returns the request filed for r (same recipient, amount and
+	// method) at or after notBefore, or nil when the bank has none. More than one
+	// candidate is ErrAmbiguousLookup: nothing is guessed.
+	FindRequest(ctx context.Context, r SendReq, notBefore time.Time) (*Request, error)
+}
+
+// ErrAmbiguousLookup means the bank shows more than one request that could be the one asked for.
+var ErrAmbiguousLookup = errors.New("bank: more than one request matches")
+
+// Eligibility is a Rail that knows whether the paying account may send by a method.
+type Eligibility interface {
+	CanSend(ctx context.Context, m Method) (bool, error)
 }
 
 // State is where a bank payment is.

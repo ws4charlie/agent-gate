@@ -97,6 +97,11 @@ func TargetFor(m Method, cur State, req Request, txn *Txn) (to State, ok bool) {
 		return cur, true
 	}
 	late := cur == Sent || cur == Settled // money already left: a bad ending is a return
+	if txn != nil && late && m.Irrevocable() && badTxn(txn.Status) {
+		// Money that left by an irrevocable method does not come back, whatever the bank says
+		// now: no return, no refund. The poller raises an alarm instead (see alarm).
+		return cur, true
+	}
 	if txn != nil {
 		switch txn.Status {
 		case TxnPending:
@@ -128,6 +133,16 @@ func TargetFor(m Method, cur State, req Request, txn *Txn) (to State, ok bool) {
 	}
 	return cur, false
 }
+
+// badTxn: a transaction status that is not a success.
+func badTxn(st string) bool {
+	return st == TxnFailed || st == TxnBlocked || st == TxnReversed || st == TxnCancelled
+}
+
+// RuleRTPAlarm is the rule of a payment by an irrevocable method that the bank reports as
+// failed, reversed or cancelled after it was sent. It is a flag for a human; the state and
+// the ledger are left as they were.
+const RuleRTPAlarm = "rtp_alarm"
 
 // effect does the money side of entering state `to`, inside the transaction
 // that writes the state. A crash or an error rolls both back; the next pass
@@ -264,6 +279,9 @@ func (s *Service) Move(ctx context.Context, p Payment, to State, actor string, d
 // error leaves the payment as it is: the poller submits again with the same
 // key, which the bank collapses, so a lost answer never pays twice.
 func (s *Service) Submit(ctx context.Context, p Payment) (Payment, error) {
+	if p.Method.Irrevocable() {
+		return s.submitIrrevocable(ctx, p)
+	}
 	req, err := s.Rail.RequestSend(ctx, SendReq{Method: p.Method, Purpose: p.Purpose, DuplicateOverride: p.DuplicateOverride, RecipientID: p.RecipientID, Cents: p.Cents(), IdempotencyKey: "ag-" + p.ID, Note: p.Memo})
 	if errors.Is(err, ErrRejected) {
 		np, merr := s.Move(ctx, p, Failed, "mercury", map[string]any{"error": err.Error()}, Change{Rule: "bank_refused"})
@@ -280,6 +298,85 @@ func (s *Service) Submit(ctx context.Context, p Payment) (Payment, error) {
 		return p, err
 	}
 	return np, nil
+}
+
+// submitIrrevocable files a request for a method whose money cannot be called back (RTP).
+// The rule that matters: an answer that is not clear (a timeout, a 5xx, a dropped
+// connection) is never read as "not paid". The payment stays held and is marked
+// unconfirmed. Before anything is sent again Gate asks the bank whether the first
+// request arrived: found, it goes on from there; not found, the same request is sent
+// again under the same key and the same method, never another key and never another
+// method; the lookup itself failing, it waits and asks again on the next pass.
+func (s *Service) submitIrrevocable(ctx context.Context, p Payment) (Payment, error) {
+	req := SendReq{Method: p.Method, Purpose: p.Purpose, DuplicateOverride: p.DuplicateOverride, RecipientID: p.RecipientID,
+		Cents: p.Cents(), IdempotencyKey: "ag-" + p.ID, Note: p.Memo}
+	if p.SubmitUnconfirmed {
+		if f, ok := s.Rail.(Finder); ok {
+			found, err := f.FindRequest(ctx, req, p.CreatedAt)
+			if err != nil {
+				s.log().Warn("bank: lookup of an unconfirmed request failed, payment stays held", "payment", p.ID, "err", err)
+				return p, err
+			}
+			if found != nil {
+				return s.confirmed(ctx, p, *found, "lookup")
+			}
+		}
+	}
+	res, err := s.Rail.RequestSend(ctx, req)
+	switch {
+	case errors.Is(err, ErrRejected):
+		// A 4xx is the bank's clear refusal (for RTP often: the recipient's bank takes neither RTP nor FedNow).
+		np, merr := s.Move(ctx, p, Failed, "mercury", map[string]any{"error": err.Error()}, Change{Rule: "rtp_refused"})
+		if merr != nil {
+			return p, merr
+		}
+		return np, err
+	case err != nil:
+		if p.SubmitUnconfirmed {
+			return p, err
+		}
+		yes := true
+		np, nerr := s.Store.Note(ctx, p.ID, "gate", map[string]any{"submit_unconfirmed": true, "error": err.Error()}, Change{Unconfirmed: &yes})
+		if nerr != nil {
+			return p, nerr
+		}
+		return np, err
+	}
+	return s.confirmed(ctx, p, res, "send")
+}
+
+// confirmed records that the bank has the request, and clears the unconfirmed mark.
+func (s *Service) confirmed(ctx context.Context, p Payment, req Request, via string) (Payment, error) {
+	no := false
+	d := map[string]any{"submitted": true, "mercury_request_id": req.ID, "mercury_status": req.Status, "via": via}
+	return s.Store.Note(ctx, p.ID, "gate", d, Change{RequestID: req.ID, Unconfirmed: &no})
+}
+
+// alarm records, once, that an irrevocable payment the bank had sent is now reported as not
+// successful. Nothing moves: the money left and cannot be called back, so it is a matter
+// for a person, not a refund. The row's rule becomes rtp_alarm, the chain gets a note, the
+// audit row says bank_alarm, and the log says error.
+func (s *Service) alarm(ctx context.Context, p Payment, txn *Txn) (Payment, error) {
+	if p.Rule == RuleRTPAlarm {
+		return p, nil
+	}
+	s.log().Error("bank: ALARM, an irrevocable payment is reported as not successful after it was sent; check it at the bank",
+		"payment", p.ID, "method", string(p.Method), "txn_status", txn.Status)
+	return s.Store.Note(ctx, p.ID, "mercury", map[string]any{"alarm": "rtp_after_sent", "mercury_txn_status": txn.Status,
+		"mercury_request_id": p.RequestID, "action": "none taken: the money is not refunded; check it at the bank"},
+		Change{Rule: RuleRTPAlarm, TxnID: txn.ID})
+}
+
+// CanSend reports whether the paying account may send by the method. A rail that cannot say is
+// taken to allow it: the bank refuses a send that is not allowed.
+func (s *Service) CanSend(ctx context.Context, m Method) (bool, error) {
+	if !m.NeedsEligibility() {
+		return true, nil
+	}
+	if e, ok := s.Rail.(Eligibility); ok {
+		return e.CanSend(ctx, m)
+	}
+	return true, nil
 }
 
 func reviewsDetail(rs []Review) []map[string]string {
@@ -356,6 +453,9 @@ func (s *Service) step(ctx context.Context, p Payment) (Payment, error) {
 		if txn, err = s.Rail.TxnForRequest(ctx, p.RequestID); err != nil {
 			return p, err
 		}
+	}
+	if txn != nil && p.State == Sent && p.Method.Irrevocable() && badTxn(txn.Status) {
+		return s.alarm(ctx, p, txn)
 	}
 	to, ok := TargetFor(p.Method, p.State, req, txn)
 	if !ok {

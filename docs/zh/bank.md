@@ -2,13 +2,13 @@
 
 [English](../bank.md)
 
-智能体可以请 Gate 用 ACH 或国内电汇（wire）向银行收款方付款。Gate 先按自己的策略检查，然后把这笔付款作为一个**需要真人在银行那边批准的请求**提交给银行。Gate 从不直接转账。它会跟踪付款的每个状态，把每一步写进审计记录，并处理 ACH 退回。
+智能体可以请 Gate 用 ACH、国内电汇（wire）或实时支付（RTP）向银行收款方付款。Gate 先按自己的策略检查，然后把这笔付款作为一个**需要真人在银行那边批准的请求**提交给银行。Gate 从不直接转账。它会跟踪付款的每个状态，把每一步写进审计记录，并处理 ACH 退回。
 
 银行是 Mercury，**只支持沙盒**（假钱）。这条通道默认关闭。
 
 ## 一笔付款怎么走
 
-1. 智能体调用 `POST /v1/bank/payments`，body 为 `{recipient_id, amount_usd, idempotency_key, memo, method, purpose, duplicate_override}`。金额精确到分。`method` 为 `ach`（默认）或 `wire`，其他值返回 `400`。
+1. 智能体调用 `POST /v1/bank/payments`，body 为 `{recipient_id, amount_usd, idempotency_key, memo, method, purpose, duplicate_override}`。金额精确到分。`method` 为 `ach`（默认）、`wire` 或 `rtp`，其他值返回 `400`。
 2. Gate 像对待其他付款一样做决定：工具为 `mercury/<method>`，网络为 `<method>`，收款方是收款方 id。智能体的收款方白名单里放 Mercury 的收款方 id。开启登记册检查时，每种方式的工具（`mercury/ach`、`mercury/wire`）各自需要已批准的登记项。收款方白名单、策略规则和预算对每种方式的作用完全相同。
    - 被拒：返回 `403`（预算类为 `429`），带规则名，写一条审计，不会向 Mercury 发任何东西。
    - 超过审批阈值：返回 `202 approval_required`。Gate 的真人运行 `agentgate approve allow <id> --by <name>`，智能体用同样的请求重试，付款就会提交。
@@ -60,6 +60,22 @@ wire 不可能出现的状态：从 `settled` 到 `returned`（到达 `returned`
 
 **已知的取舍：** Gate 在 wire 变为 `settled` 后就不再观察它，所以此后才失败或被召回的 wire 不会被发现，需要到银行手动核对。
 
+## 实时支付（RTP）
+
+RTP 就是 `method: "rtp"` 的付款：工具 `mercury/rtp`，网络 `rtp`，有自己的登记项，收款方白名单、预算和审批规则与其他方式相同。它不需要 `purpose`。它与 wire 共用同一条流程，但不共用同一套假设：它即时到账、不可撤销，所以 Gate 用最严的方式解读它的状态。
+
+**它需要什么。** 付款账户必须是 Mercury 合作银行（Column N.A.）提供的、能发 RTP 的账户：Mercury 在账户上用 `canSendRealTimePayments` 报告。收款方的银行也必须支持 RTP 或 FedNow。Gate 在启动时读取这个标志（日志写 `mercury rtp eligibility`），之后答案超过十分钟就重新读取。标志为 false 时，`rtp` 仍然登记在册，但请求会被 `403 rtp_not_eligible` 拒绝：不冻结资金，也不调用 Mercury。标志暂时读不到时，返回 `503 rtp_eligibility_unknown`。如果 Mercury 以 4xx 拒绝请求（例如收款方银行两者都不支持），付款以规则 `rtp_refused` 结束为 `failed`。
+
+**超时规则。** 对 Mercury 的请求超时或得到任何不明确的答复（5xx、连接中断），绝不当成“没付”，也绝不改用别的方式（包括 ACH）。付款继续冻结，并显示为“未确认”（`agentgate bank show` 会写明）。下一次轮询时，Gate 先问 Mercury 第一个请求有没有到。到了，付款就从那里继续。Mercury 没有，Gate 用同一个幂等键把同一个请求再发一次，所以 Mercury 不会收两次。查询本身失败，付款继续冻结，下一次轮询再问。在弄清楚之前不会发出任何新请求。
+
+**状态。** 到 `sent` 之前与 wire 相同：发出前失败，结果是 `failed`。之后：
+
+- `sent` 和 `settled` 是终态。没有退回窗口，`settled` 之后不再观察，`simulate-return` 会被拒绝。
+- 如果 Mercury 在付款发出之后报告它失败、被冲回、被拦截或被取消，Gate 不退款，也不改变状态。它只发出一次警报：日志写 `ALARM`，付款链多一条备注，审计记录为 `bank_alarm`，付款的规则变为 `rtp_alarm`。由人到银行核对。
+- RTP 不可能出现的状态：`returned`，以及 `settled` 之后的任何变化。
+
+**沙盒可能不支持 RTP。** Mercury 的文档没有承诺 RTP 能在沙盒里走完。如果不能，规则和状态映射由自动化测试覆盖，实盘开户后再验。
+
 每次状态变化及其涉及的资金（冻结、扣款、释放或退款，以及预算）在同一个数据库事务里提交，所以崩溃后要么都有要么都没有。常规对账器不会动未结束付款的冻结，只有银行轮询器会结算或释放它。
 
 每次状态变化都会在同一个事务里写一行 `bank_payment_events`（只追加的链：付款、序号、前态、后态、操作者、详情）和一条审计记录。这条链能看出谁发起、金额和收款方、策略结论和规则、Gate 审批人、Mercury 审批人以及最终状态。查看：
@@ -101,6 +117,7 @@ token 不会被记录或保存。它应当是只能“请求付款”、不能�
 - 已批准的 ACH 在 Mercury 一直是 `pending`，所以 Gate 把它停在 `bank_approved`，没有到 `sent` 或 `settled`。
 - 已批准的国内 wire 在 Mercury 以一个笼统的错误失败。Gate 把它记为 `failed` 并释放冻结。
 - 第一笔还在待批时，第二笔相同请求没有触发 24 小时拦截。
+- 沙盒账户的 `canSendRealTimePayments` 为 `true`，但 Mercury 拒绝了发往沙盒 RTP 测试收款方的 RTP（“收款方的路由号不支持实时支付”）。Gate 以规则 `rtp_refused` 把它记为 `failed`，并释放冻结。沙盒里没有任何一笔 RTP 走完。
 
 所以 `sent` 和 `settled` 目前只有自动化测试覆盖。
 
