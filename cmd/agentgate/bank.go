@@ -30,7 +30,7 @@ type mercuryFlags struct {
 
 func addMercuryFlags(c *common) mercuryFlags {
 	return mercuryFlags{
-		on:      c.fs.Bool("mercury", envBool("AG_MERCURY"), "turn on the Mercury ACH bank rail: POST /v1/bank/payments and the poller (default $AG_MERCURY, off; sandbox only)"),
+		on:      c.fs.Bool("mercury", envBool("AG_MERCURY"), "turn on the Mercury bank rail (ACH and wire): POST /v1/bank/payments and the poller (default $AG_MERCURY, off; sandbox only)"),
 		baseURL: c.fs.String("mercury-base-url", envOr("AG_MERCURY_BASE_URL", bank.SandboxBaseURL), "Mercury API base URL (default $AG_MERCURY_BASE_URL, the sandbox)"),
 		account: c.fs.String("mercury-account", os.Getenv("AG_MERCURY_ACCOUNT"), "Mercury checking account id payments are paid from (default $AG_MERCURY_ACCOUNT)"),
 		proxy:   c.fs.String("mercury-proxy", os.Getenv("AG_MERCURY_PROXY"), "egress proxy URL for Mercury calls (default $AG_MERCURY_PROXY; empty: direct)"),
@@ -78,7 +78,7 @@ func bankCmd(ctx context.Context, args []string, stdout io.Writer) error {
 		return fmt.Errorf("bank %s: need %d id argument(s)", sub, n)
 	}
 	c := newCommon("bank " + sub)
-	code := c.fs.String("code", "R01", "ACH return code to record (simulate-return)")
+	code := c.fs.String("code", "R01", "ACH return code to record (simulate-return; ACH payments only: a wire has no return window)")
 	base := c.fs.String("mercury-base-url", envOr("AG_MERCURY_BASE_URL", bank.SandboxBaseURL), "Mercury API base URL; simulate-return is refused unless it is the sandbox")
 	limit := c.fs.Int("limit", 50, "how many payments to list (list)")
 	if err := c.fs.Parse(rest); err != nil {
@@ -100,9 +100,9 @@ func bankCmd(ctx context.Context, args []string, stdout io.Writer) error {
 			return err
 		}
 		tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-		fmt.Fprintln(tw, "PAYMENT\tSTATE\tAMOUNT\tRECIPIENT\tMERCURY REQUEST\tRULE\tCREATED")
+		fmt.Fprintln(tw, "PAYMENT\tMETHOD\tSTATE\tAMOUNT\tRECIPIENT\tMERCURY REQUEST\tRULE\tCREATED")
 		for _, p := range ps {
-			fmt.Fprintf(tw, "%s\t%s\t$%s\t%s\t%s\t%s\t%s\n", p.ID, p.State, p.Amount, p.RecipientID, p.RequestID, p.Rule, p.CreatedAt.UTC().Format(time.RFC3339))
+			fmt.Fprintf(tw, "%s\t%s\t%s\t$%s\t%s\t%s\t%s\t%s\n", p.ID, p.Method.Norm(), p.State, p.Amount, p.RecipientID, p.RequestID, p.Rule, p.CreatedAt.UTC().Format(time.RFC3339))
 		}
 		return tw.Flush()
 	case "show":
@@ -114,8 +114,12 @@ func bankCmd(ctx context.Context, args []string, stdout io.Writer) error {
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(stdout, "payment   %s\nstate     %s\nagent     %s\namount    $%s\nrecipient %s\nmercury   request %s txn %s\nhold      %s\n\n",
-			p.ID, p.State, p.AgentID, p.Amount, p.RecipientID, dash(p.RequestID), dash(p.TxnID), dash(p.HoldID))
+		purpose := ""
+		if !p.Purpose.IsZero() {
+			purpose = fmt.Sprintf("purpose   %s %s\n", p.Purpose.Category, p.Purpose.AdditionalInfo)
+		}
+		fmt.Fprintf(stdout, "payment   %s\nmethod    %s\n%sstate     %s\nagent     %s\namount    $%s\nrecipient %s\nmercury   request %s txn %s\nhold      %s\n\n",
+			p.ID, p.Method.Norm(), purpose, p.State, p.AgentID, p.Amount, p.RecipientID, dash(p.RequestID), dash(p.TxnID), dash(p.HoldID))
 		for _, e := range evs {
 			from := string(e.From)
 			if from == "" {

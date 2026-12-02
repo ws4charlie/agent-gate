@@ -18,6 +18,8 @@ type Fake struct {
 	Sent int
 	// Calls counts every RequestSend call, repeats included.
 	Calls int
+	// Reqs records every RequestSend call in order, with its method and purpose.
+	Reqs []SendReq
 	// SendErr, when set, is returned by RequestSend (ErrRejected or a transport error).
 	SendErr error
 }
@@ -30,6 +32,7 @@ func (f *Fake) RequestSend(_ context.Context, r SendReq) (Request, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.Calls++
+	f.Reqs = append(f.Reqs, r)
 	if f.SendErr != nil {
 		return Request{}, f.SendErr
 	}

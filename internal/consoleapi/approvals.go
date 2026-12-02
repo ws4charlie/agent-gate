@@ -23,11 +23,22 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/ws4charlie/agent-gate/internal/approval"
+	"github.com/ws4charlie/agent-gate/internal/bank"
 )
 
 // bankTool is the tool name of the bank rail (server.BankTool; a test keeps
 // them equal).
 const bankTool = "mercury/ach"
+
+// isBankTool: every bank method has its own tool name (mercury/ach, mercury/wire).
+func isBankTool(s string) bool {
+	for _, m := range bank.Methods() {
+		if m.Tool() == s {
+			return true
+		}
+	}
+	return false
+}
 
 const (
 	approvalsPage = 50
@@ -73,7 +84,7 @@ type approvalView struct {
 
 func rail(a approval.Approval) string {
 	switch {
-	case a.Kind == "payment" && a.Subject == bankTool:
+	case a.Kind == "payment" && isBankTool(a.Subject):
 		return "bank"
 	case a.Kind == "payment":
 		return "x402"

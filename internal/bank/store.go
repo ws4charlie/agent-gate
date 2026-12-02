@@ -22,8 +22,12 @@ type Payment struct {
 	Amount                                       money.Nanos
 	State                                        State
 	Rule, HoldID, RequestID, TxnID, Env          string
-	CreatedAt, UpdatedAt                         time.Time
-	SentAt                                       *time.Time
+	// Method is how it is paid ("ach" for every payment before methods existed);
+	// Purpose is set for the methods that need one.
+	Method               Method
+	Purpose              Purpose
+	CreatedAt, UpdatedAt time.Time
+	SentAt               *time.Time
 }
 
 // Cents is the amount in whole cents (the route only accepts whole cents).
@@ -56,15 +60,15 @@ func (s *Store) SetClock(f func() time.Time) { s.now = f }
 func (s *Store) at() time.Time { return s.now().UTC().Truncate(time.Microsecond) }
 
 const cols = `id, account_id, agent_id, idem_key, fingerprint, recipient_id, amount_nanos, memo, task_id, state, rule,
-	hold_id, mercury_request_id, mercury_txn_id, created_at, updated_at, sent_at, bank_env`
+	hold_id, mercury_request_id, mercury_txn_id, created_at, updated_at, sent_at, bank_env, method, purpose_category, purpose_info`
 
 func scan(row pgx.Row) (Payment, error) {
 	var p Payment
 	var amt int64
-	var st string
+	var st, method string
 	err := row.Scan(&p.ID, &p.AccountID, &p.AgentID, &p.IdemKey, &p.Fingerprint, &p.RecipientID, &amt, &p.Memo, &p.TaskID, &st,
-		&p.Rule, &p.HoldID, &p.RequestID, &p.TxnID, &p.CreatedAt, &p.UpdatedAt, &p.SentAt, &p.Env)
-	p.Amount, p.State = money.Nanos(amt), State(st)
+		&p.Rule, &p.HoldID, &p.RequestID, &p.TxnID, &p.CreatedAt, &p.UpdatedAt, &p.SentAt, &p.Env, &method, &p.Purpose.Category, &p.Purpose.AdditionalInfo)
+	p.Amount, p.State, p.Method = money.Nanos(amt), State(st), Method(method)
 	return p, err
 }
 
@@ -100,8 +104,8 @@ func writeEvent(ctx context.Context, tx pgx.Tx, p Payment, from, to State, actor
 		cost = int64(p.Amount)
 	}
 	_, err := tx.Exec(ctx, `INSERT INTO audit_events (request_id, account_id, agent_id, kind, model, provider, status, cost_source, cost_nanos, hold_id, err, upstream_id, at)
-		VALUES ($1,$2,$3,'payment','mercury/ach','mercury',$4,'bank',$5,$6,$7,$8,$9)`,
-		"bank:"+p.ID, p.AccountID, p.AgentID, status, cost, p.HoldID, p.Rule, p.RequestID, at)
+		VALUES ($1,$2,$3,'payment',$10,'mercury',$4,'bank',$5,$6,$7,$8,$9)`,
+		"bank:"+p.ID, p.AccountID, p.AgentID, status, cost, p.HoldID, p.Rule, p.RequestID, at, p.Method.Tool())
 	return err
 }
 
@@ -110,6 +114,7 @@ func writeEvent(ctx context.Context, tx pgx.Tx, p Payment, from, to State, actor
 // the stored row with created=false.
 func (s *Store) Create(ctx context.Context, p Payment, actor string, detail map[string]any) (Payment, bool, error) {
 	p.ID, p.CreatedAt, p.UpdatedAt = "bp_"+uuid.NewString(), s.at(), s.at()
+	p.Method = p.Method.Norm()
 	if p.Env != "sandbox" { // anything else is production: the safe reading
 		p.Env = "production"
 	}
@@ -118,10 +123,10 @@ func (s *Store) Create(ctx context.Context, p Payment, actor string, detail map[
 		return Payment{}, false, err
 	}
 	defer tx.Rollback(ctx)
-	tag, err := tx.Exec(ctx, `INSERT INTO bank_payments (`+cols+`) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+	tag, err := tx.Exec(ctx, `INSERT INTO bank_payments (`+cols+`) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
 		ON CONFLICT (account_id, idem_key) DO NOTHING`,
 		p.ID, p.AccountID, p.AgentID, p.IdemKey, p.Fingerprint, p.RecipientID, int64(p.Amount), p.Memo, p.TaskID, string(p.State), p.Rule,
-		p.HoldID, p.RequestID, p.TxnID, p.CreatedAt, p.UpdatedAt, p.SentAt, p.Env)
+		p.HoldID, p.RequestID, p.TxnID, p.CreatedAt, p.UpdatedAt, p.SentAt, p.Env, string(p.Method), p.Purpose.Category, p.Purpose.AdditionalInfo)
 	if err != nil {
 		return Payment{}, false, err
 	}
@@ -165,12 +170,21 @@ func (s *Store) List(ctx context.Context, limit int) ([]Payment, error) {
 }
 
 // Open returns the payments the poller still has to look at: not final, and a
-// settled one only while an ACH return is still possible.
+// settled one only while a bad ending is still possible for its method (an ACH
+// return takes days; a settled wire is done).
 func (s *Store) Open(ctx context.Context) ([]Payment, error) {
-	rows, err := s.pool.Query(ctx, `SELECT `+cols+` FROM bank_payments
-		WHERE state IN ('received','awaiting_gate_approval','awaiting_bank_approval','bank_approved','sent')
-		   OR (state='settled' AND sent_at > $1)
-		ORDER BY created_at, id`, s.at().Add(-ReturnWindow))
+	q := `SELECT ` + cols + ` FROM bank_payments
+		WHERE state IN ('received','awaiting_gate_approval','awaiting_bank_approval','bank_approved','sent')`
+	args := []any{}
+	for _, m := range Methods() {
+		w := m.ReturnWindow()
+		if w <= 0 {
+			continue
+		}
+		args = append(args, string(m), s.at().Add(-w))
+		q += fmt.Sprintf(" OR (state='settled' AND method=$%d AND sent_at > $%d)", len(args)-1, len(args))
+	}
+	rows, err := s.pool.Query(ctx, q+" ORDER BY created_at, id", args...)
 	if err != nil {
 		return nil, err
 	}
