@@ -83,7 +83,7 @@ var paymentsUnion = `SELECT 'x402:' || e.id AS id, 'x402' AS rail, e.at, e.accou
 		WHERE d.request_id = e.request_id ORDER BY d.id DESC LIMIT 1) d ON true
 	WHERE e.account_id = ANY($1) AND e.kind = 'payment' AND e.provider = 'x402' AND e.status NOT LIKE 'reconciled_%'
 	UNION ALL
-	SELECT b.id, 'bank', b.created_at, b.account_id, b.agent_id, COALESCE(g.name, ''), 'mercury/ach', b.state, ` + bankOutcome + `,
+	SELECT b.id, 'bank', b.created_at, b.account_id, b.agent_id, COALESCE(g.name, ''), 'mercury/' || b.method, b.state, ` + bankOutcome + `,
 		b.amount_nanos, CASE WHEN b.state IN ('sent', 'settled') THEN b.amount_nanos ELSE 0 END, b.recipient_id,
 		CASE WHEN b.state = 'refused' THEN 'deny' WHEN b.state = 'awaiting_gate_approval' THEN 'approval' ELSE 'allow' END,
 		b.rule, '', '', '', '', COALESCE(NULLIF(b.mercury_txn_id, ''), b.mercury_request_id), NULL::text

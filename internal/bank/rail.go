@@ -10,6 +10,9 @@ package bank
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sort"
+	"strings"
 	"time"
 )
 
@@ -52,8 +55,110 @@ type Txn struct {
 	Posted bool   // the bank has posted it
 }
 
+// Method is how the bank moves the money. The rail and the route take it as a
+// parameter; one more method is one more entry in methods below.
+type Method string
+
+const (
+	MethodACH  Method = "ach"
+	MethodWire Method = "wire" // Mercury's domesticWire
+)
+
+// methodInfo is what differs between methods.
+type methodInfo struct {
+	// ReturnWindow is how long a settled payment is still watched for a bad
+	// ending. Zero: settled is the end.
+	ReturnWindow time.Duration
+	// NeedsPurpose: the bank requires a purpose on the request.
+	NeedsPurpose bool
+}
+
+var methods = map[Method]methodInfo{
+	MethodACH:  {ReturnWindow: 5 * 24 * time.Hour}, // an ACH return can take five days
+	MethodWire: {NeedsPurpose: true},               // a wire is final once it posts
+}
+
+// ParseMethod reads a method as an agent writes it. Empty is ACH, the method
+// of every request that existed before methods did.
+func ParseMethod(s string) (Method, bool) {
+	if s == "" {
+		return MethodACH, true
+	}
+	m := Method(s)
+	_, ok := methods[m]
+	return m, ok
+}
+
+// Norm treats the zero value as ACH.
+func (m Method) Norm() Method {
+	if m == "" {
+		return MethodACH
+	}
+	return m
+}
+
+// Tool is the tool name the agent's scope and the AI Registry see.
+func (m Method) Tool() string { return "mercury/" + string(m.Norm()) }
+
+// Network is what the payee rule sees.
+func (m Method) Network() string { return string(m.Norm()) }
+
+// NeedsPurpose reports whether a request by this method must carry a purpose.
+func (m Method) NeedsPurpose() bool { return methods[m.Norm()].NeedsPurpose }
+
+// ReturnWindow is how long Gate keeps watching a settled payment of this method.
+func (m Method) ReturnWindow() time.Duration { return methods[m.Norm()].ReturnWindow }
+
+// Methods lists every method.
+func Methods() []Method {
+	out := make([]Method, 0, len(methods))
+	for m := range methods {
+		out = append(out, m)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
+// Purpose is why the money is paid, as Mercury's simple purpose has it.
+type Purpose struct {
+	Category       string `json:"category"`
+	AdditionalInfo string `json:"additional_info,omitempty"`
+}
+
+// purposeInfo lists the categories Mercury accepts and what each says about
+// additional information: "required", "optional" or "no" (refused).
+var purposeInfo = map[string]string{
+	"employee": "no", "landlord": "no", "vendor": "required", "contractor": "required", "subsidiary": "optional",
+	"transferToMyExternalAccount": "no", "familyMemberOrFriend": "no", "forGoodsOrServices": "no",
+	"angelInvestment": "no", "savingsOrInvestments": "no", "expenses": "no", "travel": "no", "other": "required",
+}
+
+// Validate checks a purpose against Mercury's rules, so a bad one is a 400
+// here and not a refusal from the bank.
+func (p Purpose) Validate() error {
+	rule, ok := purposeInfo[p.Category]
+	if !ok {
+		return fmt.Errorf("purpose.category %q is not one Mercury accepts", p.Category)
+	}
+	info := strings.TrimSpace(p.AdditionalInfo)
+	switch {
+	case rule == "required" && info == "":
+		return fmt.Errorf("purpose.additional_info is required for category %q", p.Category)
+	case rule == "no" && info != "":
+		return fmt.Errorf("purpose.additional_info is not accepted for category %q", p.Category)
+	}
+	return nil
+}
+
+// IsZero reports whether no purpose was given.
+func (p Purpose) IsZero() bool { return p.Category == "" && p.AdditionalInfo == "" }
+
 // SendReq asks the bank for a payment that waits for approval.
 type SendReq struct {
+	// Method is how to pay; empty means ACH.
+	Method Method
+	// Purpose is required by methods that need one (a wire).
+	Purpose     Purpose
 	RecipientID string
 	Cents       int64
 	// IdempotencyKey is passed through: the bank collapses a repeat of the same
@@ -96,7 +201,8 @@ const (
 )
 
 // Final reports whether no further change is expected. Settled is not final:
-// an ACH can still come back for ReturnWindow.
+// an ACH can still come back for its ReturnWindow. A settled wire is, in
+// practice, the end: the poller stops watching it (see Method.ReturnWindow).
 func (s State) Final() bool {
 	switch s {
 	case Refused, Cancelled, Failed, Returned:
@@ -104,9 +210,6 @@ func (s State) Final() bool {
 	}
 	return false
 }
-
-// ReturnWindow is how long Gate keeps watching a sent payment for an ACH return.
-const ReturnWindow = 5 * 24 * time.Hour
 
 // order lists the forward path of a payment that goes through.
 var order = []State{AwaitingBankApproval, BankApproved, Sent, Settled}
