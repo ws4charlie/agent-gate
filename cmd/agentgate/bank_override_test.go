@@ -1,0 +1,55 @@
+package main
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"github.com/ws4charlie/agent-gate/internal/bank"
+)
+
+// bank list and bank show say when a payment carries the duplicate override.
+func TestBankListAndShowShowTheOverride(t *testing.T) {
+	c := newCLI(t)
+	ctx := context.Background()
+	store := bank.NewStore(c.pool)
+	for _, over := range []bool{true, false} {
+		key := "plain"
+		if over {
+			key = "dup"
+		}
+		if _, _, err := store.Create(ctx, bank.Payment{AccountID: c.acct, AgentID: "ag", IdemKey: key, Fingerprint: key, RecipientID: "r", Amount: 1_000_000_000,
+			State: bank.Received, Method: bank.MethodACH, DuplicateOverride: over}, "t", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out, err := c.run("bank", "list")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) != 3 || !strings.HasSuffix(strings.Fields(lines[0])[len(strings.Fields(lines[0]))-1], "OVERRIDE") {
+		t.Fatalf("list:\n%s", out)
+	}
+	yes := 0
+	for _, l := range lines[1:] {
+		if f := strings.Fields(l); f[len(f)-1] == "yes" {
+			yes++
+		} else if f[len(f)-1] != "-" {
+			t.Fatalf("override column: %q", l)
+		}
+	}
+	if yes != 1 {
+		t.Fatalf("want one override row:\n%s", out)
+	}
+	id := ""
+	for _, l := range lines[1:] {
+		if f := strings.Fields(l); f[len(f)-1] == "yes" {
+			id = f[0]
+		}
+	}
+	show, err := c.run("bank", "show", id)
+	if err != nil || !strings.Contains(show, "duplicate_override") {
+		t.Fatalf("show: %v\n%s", err, show)
+	}
+}

@@ -157,6 +157,9 @@ func (c *call) bankPay() {
 		return
 	}
 	c.ev.Model = method.Tool()
+	if in.DuplicateOverride {
+		c.approvalRule = RuleDuplicateOverride
+	}
 	amount, err := money.FromUSD(in.AmountUSD.String())
 	if err != nil || amount <= 0 || int64(amount)%10_000_000 != 0 { // the bank takes whole cents
 		c.fail(http.StatusBadRequest, audit.StatusBadRequest, "bad_request", "amount_usd must be a positive amount in whole cents", nil)
@@ -212,11 +215,15 @@ func (c *call) bankPay() {
 	}
 	if !created { // a key that was used before: the stored answer, never a second payment
 		switch {
-		case row.Method.Norm() != method || row.Purpose != purpose || row.DuplicateOverride != in.DuplicateOverride:
-			// The key is one payment: the same key for another method, purpose or
-			// duplicate_override is a conflict, never a second payment.
+		case row.Method.Norm() != method || row.Purpose != purpose:
+			// The key is one payment: the same key for another method or purpose is
+			// a conflict, never a second payment.
 			c.fail(http.StatusConflict, audit.StatusIdempotencyConflict, "idempotency_method_conflict",
-				"idempotency_key was used for a payment with another method, purpose or duplicate_override", map[string]any{"payment_id": row.ID})
+				"idempotency_key was used for a payment with another method or purpose", map[string]any{"payment_id": row.ID})
+			return
+		case row.DuplicateOverride != in.DuplicateOverride:
+			c.fail(http.StatusConflict, audit.StatusIdempotencyConflict, "idempotency_override_conflict",
+				"idempotency_key was used for a payment with another duplicate_override", map[string]any{"payment_id": row.ID})
 			return
 		case row.Fingerprint != fp:
 			c.fail(http.StatusUnprocessableEntity, audit.StatusIdempotencyConflict, "idempotency_conflict", "idempotency_key was used for a different payment",
@@ -295,7 +302,15 @@ func (c *call) bankPay() {
 
 	preq := policy.Request{AgentID: agent.ID, Kind: policy.KindPayment, Tool: method.Tool(), Payee: in.RecipientID, Network: method.Network(),
 		Amount: amount, TaskID: task, HoldID: hold.ID, Approved: approved}
-	d, ok := c.evaluate(preq, approvalID)
+	d, ok := c.evaluateWith(preq, approvalID, func(d policy.Decision) (policy.Decision, bool) {
+		if in.DuplicateOverride && d.Verdict == policy.Allow && !approved {
+			// A deliberate repeat always needs a Gate human, whatever the amount and the
+			// threshold. The engine allowed it; the decision that is logged says otherwise.
+			return policy.Decision{Verdict: policy.RequireApproval, Rule: RuleDuplicateOverride,
+				Reason: "duplicate_override: a deliberate repeat payment needs a Gate human, whatever the amount"}, true
+		}
+		return d, false
+	})
 	c.notePayment(method.Network(), int64(amount))
 	if ok {
 		c.noteDecision(d)
@@ -304,13 +319,6 @@ func (c *call) bankPay() {
 		c.release(hold, "policy unavailable")
 		end(bank.Failed, "policy_unavailable", nil)
 		return
-	}
-	if in.DuplicateOverride && d.Verdict == policy.Allow && !approved {
-		// A deliberate repeat always needs a Gate human, whatever the amount and the
-		// threshold. The engine allowed it; the decision is changed here, and the row says so.
-		d = policy.Decision{Verdict: policy.RequireApproval, Rule: RuleDuplicateOverride,
-			Reason: "duplicate_override: a deliberate repeat payment needs a Gate human, whatever the amount"}
-		c.logDecision(preq, d, approvalID)
 	}
 	facts := map[string]any{"request_id": c.ev.RequestID, "amount_usd": amount.String(), "recipient_id": in.RecipientID,
 		"verdict": string(d.Verdict), "rule": d.Rule, "approval_id": approvalID}

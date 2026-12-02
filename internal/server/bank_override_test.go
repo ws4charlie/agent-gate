@@ -149,3 +149,111 @@ func TestBankOverrideIsAudited(t *testing.T) {
 		t.Fatalf("decision rows: queued for the override %v, allowed on approval %v", sawQueue, sawAllow)
 	}
 }
+
+// An engine Deny stays a Deny: the override asks for a human only when the engine allowed it.
+func TestBankOverrideDoesNotTurnADenyIntoAnApproval(t *testing.T) {
+	b := newBankEnv(t)
+	code, m := b.payDup("rcpt-not-allowed", "10", "deny", "true")
+	if code != http.StatusForbidden || errCode(m) == "" || m["status"] == "approval_required" {
+		t.Fatalf("%d %v", code, m)
+	}
+	code, m = b.payDup(rcpt, "150", "budget", "true") // over the $100 daily budget
+	if code != http.StatusTooManyRequests {
+		t.Fatalf("%d %v", code, m)
+	}
+	var n int
+	_ = b.pool.QueryRow(context.Background(), `SELECT count(*) FROM approvals`).Scan(&n)
+	if n != 0 || b.fake.Calls != 0 {
+		t.Fatalf("%d approvals queued, %d bank calls", n, b.fake.Calls)
+	}
+}
+
+// An approval whose fingerprint is not this request's gets a 422, as on every other rail.
+func TestBankOverrideApprovalWithWrongFingerprintIs422(t *testing.T) {
+	b := newBankEnv(t)
+	_, m := b.payDup(rcpt, "10", "fp", "true")
+	if _, err := b.srv.Approvals.Allow(context.Background(), m["approval_id"].(string), "alice"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.pool.Exec(context.Background(), `UPDATE approvals SET fingerprint='not-this-request' WHERE idem_key='fp'`); err != nil {
+		t.Fatal(err)
+	}
+	code, m := b.payDup(rcpt, "10", "fp", "true")
+	if code != http.StatusUnprocessableEntity || errCode(m) != "approval_mismatch" || b.fake.Calls != 0 {
+		t.Fatalf("%d %v calls %d", code, m, b.fake.Calls)
+	}
+}
+
+// Many requests at once with the same key and the override: one payment, one approval, one hold.
+func TestBankConcurrentSameKeyWithOverrideOnePayment(t *testing.T) {
+	b := newBankEnv(t)
+	const n = 8
+	codes := make(chan int, n)
+	for i := 0; i < n; i++ {
+		go func() { c, _ := b.payDup(rcpt, "10", "same", "true"); codes <- c }()
+	}
+	for i := 0; i < n; i++ {
+		switch c := <-codes; c {
+		case http.StatusAccepted, http.StatusOK, http.StatusConflict:
+		default:
+			t.Fatalf("unexpected status %d", c)
+		}
+	}
+	ps, _ := b.svc.Store.List(context.Background(), 10)
+	var approvals, holds int
+	_ = b.pool.QueryRow(context.Background(), `SELECT count(*) FROM approvals`).Scan(&approvals)
+	_ = b.pool.QueryRow(context.Background(), `SELECT count(*) FROM holds WHERE kind='payment'`).Scan(&holds)
+	if len(ps) != 1 || approvals != 1 || holds != 1 || b.fake.Calls != 0 {
+		t.Fatalf("%d payments, %d approvals, %d holds, %d bank calls", len(ps), approvals, holds, b.fake.Calls)
+	}
+}
+
+// The 202 audit event carries the real rule, and the approver sees why it waits.
+func TestBankOverrideAuditEventAndApprovalReason(t *testing.T) {
+	b := newBankEnv(t)
+	_, m := b.payDup(rcpt, "10", "ev", "true")
+	first := m["request_id"]
+	var status, rule string
+	if err := b.pool.QueryRow(context.Background(), `SELECT status, err FROM audit_events WHERE request_id=$1`, m["request_id"]).Scan(&status, &rule); err != nil ||
+		status != "approval_required" || rule != "duplicate_override" {
+		t.Fatalf("audit row %q %q %v", status, rule, err)
+	}
+	// a repeat while it waits says the same
+	_, m = b.payDup(rcpt, "10", "ev", "true")
+	if err := b.pool.QueryRow(context.Background(), `SELECT status, err FROM audit_events WHERE request_id=$1`, m["request_id"]).Scan(&status, &rule); err != nil || rule != "duplicate_override" {
+		t.Fatalf("repeat audit row %q %q %v", status, rule, err)
+	}
+	var reason string
+	if err := b.pool.QueryRow(context.Background(), `SELECT reason FROM approvals WHERE idem_key='ev'`).Scan(&reason); err != nil || !strings.Contains(reason, "duplicate_override") {
+		t.Fatalf("approval reason %q %v", reason, err)
+	}
+	// the first decision row already reads require_approval / duplicate_override, and nothing says allow before it
+	rows, err := b.pool.Query(context.Background(), `SELECT decision, rule FROM policy_decisions WHERE request_id=$1 ORDER BY id`, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var got []string
+	for rows.Next() {
+		var d, r string
+		_ = rows.Scan(&d, &r)
+		got = append(got, d+"/"+r)
+	}
+	if strings.Join(got, " ") != "require_approval/duplicate_override" {
+		t.Fatalf("decision rows %v, want only require_approval/duplicate_override", got)
+	}
+}
+
+// The key conflict on the override has its own code.
+func TestBankOverrideConflictHasItsOwnCode(t *testing.T) {
+	b := newBankEnv(t)
+	b.payDup(rcpt, "10", "k", "")
+	if code, m := b.payDup(rcpt, "10", "k", "true"); code != http.StatusConflict || errCode(m) != "idempotency_override_conflict" {
+		t.Fatalf("%d %v", code, m)
+	}
+	b.bothTools()
+	b.payWire(rcpt, "10", "k2", wirePurpose)
+	if code, m := b.pay(rcpt, "10", "k2"); code != http.StatusConflict || errCode(m) != "idempotency_method_conflict" {
+		t.Fatalf("%d %v", code, m)
+	}
+}

@@ -227,6 +227,15 @@ func (c *call) logDecided(req policy.Request, x decided, approvalID string) {
 // evaluate loads the snapshot, decides, and logs the decision.
 // ok=false means a response was already written (internal error).
 func (c *call) evaluate(req policy.Request, approvalID string) (policy.Decision, bool) {
+	return c.evaluateWith(req, approvalID, nil)
+}
+
+// evaluateWith is evaluate with a last word for the caller. adjust sees the
+// decision that counted; when it returns changed=true the changed decision is
+// the one logged (the engines' own verdict is not, so the log never says allow
+// for a request that waits). Such a row carries no Cedar verdict, which keeps
+// it out of the Go/Cedar agreement count.
+func (c *call) evaluateWith(req policy.Request, approvalID string, adjust func(policy.Decision) (policy.Decision, bool)) (policy.Decision, bool) {
 	snap, err := c.s.Agents.Snapshot(c.ctx, c.agent.ID, req.TaskID)
 	if err != nil {
 		c.s.Log.Error("policy snapshot", "request_id", c.ev.RequestID, "err", err)
@@ -235,6 +244,12 @@ func (c *call) evaluate(req policy.Request, approvalID string) (policy.Decision,
 	}
 	c.snap = snap
 	x := c.decide(req, snap)
+	if adjust != nil {
+		if nd, changed := adjust(x.d); changed {
+			c.logDecision(req, nd, approvalID)
+			return nd, true
+		}
+	}
 	c.logDecided(req, x, approvalID)
 	return x.d, true
 }
@@ -389,6 +404,9 @@ func (c *call) queueApproval(h ledger.Hold, req policy.Request, idem, fp string,
 
 func (c *call) respondApprovalRequired(a approval.Approval) {
 	c.ev.Err = policy.RuleApprovalThreshold
+	if c.approvalRule != "" { // the rail knows why it waits (the bank's duplicate override)
+		c.ev.Err = c.approvalRule
+	}
 	if c.rpc { // a tool call: the answer is a JSON-RPC error carrying the approval id
 		c.writeRPCError(http.StatusOK, "approval_required", "a human must approve this tool call; replay it with the same Idempotency-Key after approval",
 			map[string]any{"approval_id": a.ID, "request_id": c.ev.RequestID, "amount": a.Amount.String(), "expires_at": a.ExpiresAt.UTC().Format(time.RFC3339)})

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/ws4charlie/agent-gate/internal/agents"
 	"github.com/ws4charlie/agent-gate/internal/approval"
 	"github.com/ws4charlie/agent-gate/internal/db/dbtest"
@@ -23,6 +24,7 @@ type cli struct {
 	st   *agents.Store
 	q    *approval.Queue
 	led  *ledger.Postgres
+	pool *pgxpool.Pool
 }
 
 func newCLI(t *testing.T) *cli {
@@ -31,7 +33,7 @@ func newCLI(t *testing.T) *cli {
 	cc := pool.Config().ConnConfig
 	t.Setenv("DATABASE_URL", fmt.Sprintf("host=%s port=%d user=%s dbname=%s", cc.Host, cc.Port, cc.User, cc.Database))
 	t.Setenv("AG_CONFIG", "")
-	c := &cli{t: t, st: agents.NewStore(pool), led: ledger.New(pool)}
+	c := &cli{t: t, st: agents.NewStore(pool), led: ledger.New(pool), pool: pool}
 	c.q = &approval.Queue{Store: approval.NewStore(pool), Ledger: c.led}
 	var err error
 	if c.acct, err = c.led.CreateAccount(context.Background(), "a"); err != nil {
@@ -124,7 +126,7 @@ func TestApproveCLI(t *testing.T) {
 			t.Fatal(err)
 		}
 		ap, _, err := c.q.Create(ctx, approval.Approval{AgentID: a.ID, AccountID: c.acct, IdemKey: key, RequestID: "r", Kind: "model",
-			Subject: "m", Amount: 5, Fingerprint: "fp", HoldID: h.ID}, time.Hour)
+			Subject: "m", Amount: 5, Fingerprint: "fp", HoldID: h.ID, Reason: "reason for " + key}, time.Hour)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -136,7 +138,10 @@ func TestApproveCLI(t *testing.T) {
 	if err != nil || !strings.Contains(out, one.ID) || !strings.Contains(out, two.ID) || !strings.Contains(out, "k") {
 		t.Fatalf("%q %v", out, err)
 	}
-	if out, err = c.run("approve", "allow", one.ID, "--by", "alice"); err != nil || !strings.Contains(out, "alice") {
+	if !strings.Contains(out, "reason for a") { // the approver sees why it waits
+		t.Fatalf("no reason in the list: %q", out)
+	}
+	if out, err = c.run("approve", "allow", one.ID, "--by", "alice"); err != nil || !strings.Contains(out, "alice") || !strings.Contains(out, "reason for a") {
 		t.Fatalf("%q %v", out, err)
 	}
 	if got, _ := c.q.Get(ctx, one.ID); got.Status != approval.Approved || got.DecidedBy != "alice" {

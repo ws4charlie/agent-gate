@@ -19,7 +19,7 @@ agent asks -> Gate policy -> Gate human (above the threshold) -> request at Merc
    - Allowed: the money is held, the request is filed at Mercury, and the answer is `202 {payment_id, state: "awaiting_bank_approval", mercury_request_id}`.
 3. A Mercury user approves or cancels the request in the Mercury dashboard. Gate polls (every 30 seconds by default) and moves the state.
 
-The same `idempotency_key` is one payment. The same key with another method or purpose is `409 idempotency_method_conflict`, never a second payment. The payment row is created first, before any money is held, so two requests with the same key at once cannot both act: the second gets the stored answer (or `409 request_in_flight` while the first is still deciding), and the bank is not asked twice.
+The same `idempotency_key` is one payment. The same key with another method or purpose is `409 idempotency_method_conflict`, and with another `duplicate_override` it is `409 idempotency_override_conflict`. Neither makes a second payment. The payment row is created first, before any money is held, so two requests with the same key at once cannot both act: the second gets the stored answer (or `409 request_in_flight` while the first is still deciding), and the bank is not asked twice.
 
 ## States
 
@@ -90,12 +90,13 @@ The token is never logged or stored. It should be a Mercury token that can reque
 
 Mercury blocks a payment when the same account sent the same amount to the same recipient by the same method in the last 24 hours. A new idempotency key does not get around it. On the request path (what Gate uses) the check runs when the request is created, not when it is approved. Mercury refuses it with a 4xx, which Gate records as `bank_refused` (the payment ends `failed` and the hold is freed).
 
-A deliberate repeat skips the check with Mercury's `duplicateCheckOverride`. Gate will allow that only through its own approval and with an audit record. To ask for it, send `duplicate_override: true`. It works like this:
+A deliberate repeat skips the check with Mercury's `duplicateCheckOverride`. Gate passes it only for a payment a Gate human approved, and records it in the audit. To ask for it, send `duplicate_override: true`:
 
-- A payment with the override always waits for a Gate human, whatever the amount and the approval threshold. The agent cannot approve it. Gate's decision row says `duplicate_override`, and a second row records the approval.
-- The override is part of the payment. An approval given without it cannot file a payment with it, and the other way round. The same key with another override value is `409`.
+- A payment with the override always waits for a Gate human, whatever the amount and the approval threshold. Any Gate human can approve it, with `agentgate approve allow <id> --by <name>` or in the console. The agent cannot.
+- The approver sees why it waits: the approval's reason says `duplicate_override` (`agentgate approve list` shows it).
+- The override is part of the payment. An approval given without it cannot file a payment with it, and the other way round. The same key with another override value is `409 idempotency_override_conflict`.
 - Gate sends `duplicateCheckOverride` to Mercury only when it files the approved payment.
-- Every event in the payment's chain shows `duplicate_override: true`, with the Gate approver. `agentgate bank list` and `show` show it too.
+- The audit shows it. The decision row reads `require_approval` with the rule `duplicate_override`, and a second row records the approval. The `approval_required` event carries the same rule, and every event in the payment's chain shows `duplicate_override: true`, with the Gate approver. `agentgate bank list` and `show` show it too.
 
 A weekly payment of the same amount is outside the window and needs no override.
 

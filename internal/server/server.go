@@ -230,16 +230,19 @@ func writeErr(w http.ResponseWriter, f provider.Format, status int, code, msg st
 // ---- request state ----
 
 type call struct {
-	s     *Server
-	w     http.ResponseWriter
-	r     *http.Request
-	f     provider.Format
-	ctx   context.Context
-	span  trace.Span
-	start time.Time
-	ev    audit.Event
-	ext   audit.Extra
-	done  bool
+	// approvalRule, when set, is the rule an approval_required answer records
+	// instead of approval_threshold (the bank's duplicate override).
+	approvalRule string
+	s            *Server
+	w            http.ResponseWriter
+	r            *http.Request
+	f            provider.Format
+	ctx          context.Context
+	span         trace.Span
+	start        time.Time
+	ev           audit.Event
+	ext          audit.Extra
+	done         bool
 
 	rpc   bool            // answering in JSON-RPC (the /mcp route)
 	rpcID json.RawMessage // id of the JSON-RPC request being answered

@@ -100,9 +100,9 @@ func bankCmd(ctx context.Context, args []string, stdout io.Writer) error {
 			return err
 		}
 		tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-		fmt.Fprintln(tw, "PAYMENT\tMETHOD\tOVERRIDE\tSTATE\tAMOUNT\tRECIPIENT\tMERCURY REQUEST\tRULE\tCREATED")
+		fmt.Fprintln(tw, "PAYMENT\tMETHOD\tSTATE\tAMOUNT\tRECIPIENT\tMERCURY REQUEST\tRULE\tCREATED\tOVERRIDE")
 		for _, p := range ps {
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t$%s\t%s\t%s\t%s\t%s\n", p.ID, p.Method.Norm(), overrideMark(p), p.State, p.Amount, p.RecipientID, p.RequestID, p.Rule, p.CreatedAt.UTC().Format(time.RFC3339))
+			fmt.Fprintf(tw, "%s\t%s\t%s\t$%s\t%s\t%s\t%s\t%s\t%s\n", p.ID, p.Method.Norm(), p.State, p.Amount, p.RecipientID, p.RequestID, p.Rule, p.CreatedAt.UTC().Format(time.RFC3339), overrideMark(p))
 		}
 		return tw.Flush()
 	case "show":
