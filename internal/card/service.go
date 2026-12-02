@@ -246,6 +246,8 @@ func kindName(agent bool) string {
 // swipe on a card Gate knows.
 type Report struct {
 	Seen, Matched, Unmatched, UnknownCard, Expired, Swept int
+	// Skipped: another pass held the lock, so this one did nothing.
+	Skipped bool
 }
 
 // ReceivedTTL is how long a purchase may sit in "received" (the claim, before
@@ -262,12 +264,16 @@ const LostApprovalTTL = 5 * time.Minute
 // whose window ended with no swipe expire. Every result is an event in an
 // append-only chain plus an audit row, and the budget charge of a matched
 // purchase is closed at the real amount. It is safe to run again and again,
-// and two runs at once take turns: a Postgres advisory lock covers the pass.
+// and two runs at once do not overlap: a Postgres advisory lock covers the pass, and a run that finds it taken returns at once with Skipped set.
 func (s *Service) Reconcile(ctx context.Context) (Report, error) {
 	var rep Report
-	unlock, err := s.Store.LockReconcile(ctx)
+	unlock, ok, err := s.Store.LockReconcile(ctx)
 	if err != nil {
 		return rep, err
+	}
+	if !ok {
+		rep.Skipped = true // another pass is running; this one is not needed
+		return rep, nil
 	}
 	defer unlock()
 

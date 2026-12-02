@@ -550,18 +550,27 @@ func (s *Store) SetHold(ctx context.Context, id, holdID string) error {
 // reconcileLock is the advisory-lock key of a reconciliation pass.
 const reconcileLock = "card:reconcile"
 
-// LockReconcile takes the lock that makes reconciliation passes take turns,
-// across processes too, and returns the function that gives it back. It is a
-// session-level advisory lock on a connection of its own, so no transaction
-// stays open across the call to Mercury.
-func (s *Store) LockReconcile(ctx context.Context) (func(), error) {
+// LockReconcile tries to take the lock that makes reconciliation passes take
+// turns, across processes too. ok=false means another pass holds it: the
+// caller skips (a reconciler is periodic, so one skipped pass costs nothing).
+// It never waits, so a pass that cannot run does not sit on a pooled
+// connection. The lock is session-level on a connection of its own, which the
+// pass keeps until unlock: a pass therefore needs two pooled connections, the
+// lock's and one for its work, and it holds no transaction across the call to
+// Mercury.
+func (s *Store) LockReconcile(ctx context.Context) (unlock func(), ok bool, err error) {
 	conn, err := s.pool.Acquire(ctx)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock(hashtextextended($1, 0))`, reconcileLock); err != nil {
+	var got bool
+	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock(hashtextextended($1, 0))`, reconcileLock).Scan(&got); err != nil {
 		conn.Release()
-		return nil, err
+		return nil, false, err
+	}
+	if !got {
+		conn.Release() // at once: nothing else may be starved by this attempt
+		return nil, false, nil
 	}
 	return func() {
 		uctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -571,7 +580,7 @@ func (s *Store) LockReconcile(ctx context.Context) (func(), error) {
 			return
 		}
 		conn.Release()
-	}, nil
+	}, true, nil
 }
 
 // InStates returns the purchases in any of the given states, oldest first.

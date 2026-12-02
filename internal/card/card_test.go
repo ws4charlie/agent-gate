@@ -107,7 +107,16 @@ type rig struct {
 
 func newRig(t *testing.T) *rig {
 	t.Helper()
-	pool := dbtest.New(t)
+	// A small pool on purpose, as bank's tests have used since T16: code that
+	// holds a connection and asks the pool for another deadlocks here on any
+	// machine, not only on a CI runner with few CPUs.
+	cfg := dbtest.New(t).Config()
+	cfg.MaxConns = 2
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
 	led := ledger.New(pool)
 	acct, err := led.CreateAccount(context.Background(), "a")
 	if err != nil {
@@ -417,7 +426,7 @@ func TestRailSurface(t *testing.T) {
 
 const (
 	testPAN = "4111111111111111"
-	testCVC = "737"
+	testCVC = "86190" // five digits, so a random uuid or timestamp in a dump cannot contain it by chance
 )
 
 // mercuryStub answers like Mercury's card API, and, to be hard on Gate, puts
@@ -481,7 +490,9 @@ func TestNoNumberCVVOrExpiryIsStoredOrLogged(t *testing.T) {
 	r.reconcile()
 	_ = p
 
-	secrets := []string{testPAN, testCVC, "2031", "09/31", "09/2031", "4111 1111"}
+	// Bare "2031" is not searched for: a uuid group can be 2031. The forms a leak
+	// would take are: the expiry as JSON, as month/year, or the number in pieces.
+	secrets := []string{testPAN, testCVC, `"year":2031`, `"year": 2031`, "09/31", "09/2031", "4111 1111"}
 	check := func(where, text string) {
 		t.Helper()
 		for _, s := range secrets {
@@ -554,12 +565,15 @@ func TestConcurrentReconcileNeverDoubleMatches(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if _, err := r.svc.Reconcile(context.Background()); err != nil {
+			if _, err := r.svc.Reconcile(context.Background()); err != nil { // a pass that finds the lock taken skips: fine
 				t.Error(err)
 			}
 		}()
 	}
 	wg.Wait()
+	if rep := r.reconcile(); rep.Skipped || rep.Matched+rep.Unmatched+rep.UnknownCard+rep.Expired != 0 {
+		t.Errorf("one more sequential pass must change nothing: %+v", rep)
+	}
 	var matched, unmatched int
 	_ = r.pool.QueryRow(context.Background(), `SELECT count(*) FILTER (WHERE result='matched'), count(*) FILTER (WHERE result='unmatched') FROM card_swipes`).Scan(&matched, &unmatched)
 	if matched != 1 || unmatched != 1 {
