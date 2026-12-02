@@ -24,8 +24,10 @@ import (
 	"github.com/ws4charlie/agent-gate/internal/run"
 )
 
-// Bank rail names. The tool name is what the agent's tool scope and the AI
-// Registry see for every bank payment; the network is what the payee rule sees.
+// Bank rail names for ACH, the default method. The tool name is what the
+// agent's tool scope and the AI Registry see for a bank payment; the network is
+// what the payee rule sees. Every method has its own pair: bank.Method.Tool and
+// bank.Method.Network ("mercury/wire", "wire").
 const (
 	BankTool    = "mercury/ach"
 	BankNetwork = "ach"
@@ -39,10 +41,17 @@ type bankReq struct {
 	AmountUSD   json.Number `json:"amount_usd"`
 	IdemKey     string      `json:"idempotency_key"`
 	Memo        string      `json:"memo"`
+	// Method is "ach" (the default) or "wire". A wire needs Purpose.
+	Method  string        `json:"method"`
+	Purpose *bank.Purpose `json:"purpose"`
 }
 
 func bankView(p bank.Payment, replay bool) map[string]any {
-	v := map[string]any{"payment_id": p.ID, "state": string(p.State), "recipient_id": p.RecipientID, "amount_usd": p.Amount.String()}
+	v := map[string]any{"payment_id": p.ID, "state": string(p.State), "recipient_id": p.RecipientID, "amount_usd": p.Amount.String(),
+		"method": string(p.Method.Norm())}
+	if !p.Purpose.IsZero() {
+		v["purpose"] = p.Purpose
+	}
 	if p.RequestID != "" {
 		v["mercury_request_id"] = p.RequestID
 	}
@@ -60,7 +69,7 @@ func (s *Server) handleBankPayment(w http.ResponseWriter, r *http.Request) {
 	reqID := uuid.NewString()
 	ctx, span := s.Tracer.Start(r.Context(), "gateway.bank_payment", trace.WithAttributes(attribute.String("request.id", reqID)))
 	c := &call{s: s, w: w, r: r, f: provider.FormatOpenAI, ctx: ctx, span: span, start: time.Now(),
-		ev: audit.Event{RequestID: reqID, Kind: "payment", Provider: "mercury", Model: BankTool, At: time.Now()}}
+		ev: audit.Event{RequestID: reqID, Kind: "payment", Provider: "mercury", Model: "mercury/bank", At: time.Now()}}
 	w.Header().Set("X-Request-Id", reqID)
 	c.bankPay()
 }
@@ -112,9 +121,32 @@ func (c *call) bankPay() {
 	body, err := io.ReadAll(http.MaxBytesReader(c.w, c.r.Body, 1<<16))
 	var in bankReq
 	if err != nil || json.Unmarshal(body, &in) != nil || strings.TrimSpace(in.RecipientID) == "" || len(in.RecipientID) > 128 || len(in.Memo) > 200 {
-		c.fail(http.StatusBadRequest, audit.StatusBadRequest, "bad_request", "need JSON {recipient_id, amount_usd, idempotency_key, memo}", nil)
+		c.fail(http.StatusBadRequest, audit.StatusBadRequest, "bad_request", "need JSON {recipient_id, amount_usd, idempotency_key, memo, method, purpose}", nil)
 		return
 	}
+	method, ok := bank.ParseMethod(strings.ToLower(strings.TrimSpace(in.Method)))
+	if !ok {
+		c.fail(http.StatusBadRequest, audit.StatusBadRequest, "bad_request", "method must be one of: "+methodList(), nil)
+		return
+	}
+	var purpose bank.Purpose
+	if in.Purpose != nil {
+		purpose = bank.Purpose{Category: strings.TrimSpace(in.Purpose.Category), AdditionalInfo: strings.TrimSpace(in.Purpose.AdditionalInfo)}
+	}
+	switch {
+	case method.NeedsPurpose() && purpose.IsZero():
+		c.fail(http.StatusBadRequest, audit.StatusBadRequest, "bad_request", "a "+string(method)+" payment needs purpose {category, additional_info}", nil)
+		return
+	case method.NeedsPurpose():
+		if perr := purpose.Validate(); perr != nil {
+			c.fail(http.StatusBadRequest, audit.StatusBadRequest, "bad_request", perr.Error(), nil)
+			return
+		}
+	case !purpose.IsZero():
+		c.fail(http.StatusBadRequest, audit.StatusBadRequest, "bad_request", "purpose applies to a "+methodsNeedingPurpose()+" payment only", nil)
+		return
+	}
+	c.ev.Model = method.Tool()
 	amount, err := money.FromUSD(in.AmountUSD.String())
 	if err != nil || amount <= 0 || int64(amount)%10_000_000 != 0 { // the bank takes whole cents
 		c.fail(http.StatusBadRequest, audit.StatusBadRequest, "bad_request", "amount_usd must be a positive amount in whole cents", nil)
@@ -133,7 +165,10 @@ func (c *call) bankPay() {
 		return
 	}
 	in.RecipientID = strings.TrimSpace(in.RecipientID)
-	fp := approval.Fingerprint("bank", BankNetwork, strings.ToLower(in.RecipientID), itoa(int64(amount)), task, in.Memo)
+	fp := approval.Fingerprint("bank", method.Network(), strings.ToLower(in.RecipientID), itoa(int64(amount)), task, in.Memo)
+	if !purpose.IsZero() { // ACH has none, so its fingerprint is what it always was
+		fp = approval.Fingerprint("bank", method.Network(), strings.ToLower(in.RecipientID), itoa(int64(amount)), task, in.Memo, purpose.Category, purpose.AdditionalInfo)
+	}
 
 	// Claim the key first. The payment row is the claim: it exists before any
 	// money is held, so a second request with the same key finds it and never
@@ -142,8 +177,8 @@ func (c *call) bankPay() {
 	actor := "agent:" + agent.ID
 	row, created := bank.Payment{}, false
 	base := bank.Payment{AccountID: acct, AgentID: agent.ID, IdemKey: idem, Fingerprint: fp, RecipientID: in.RecipientID,
-		Amount: amount, Memo: in.Memo, TaskID: task, State: bank.Received, Env: b.Env}
-	if p, err := b.Store.ByIdem(c.ctx, acct, idem); err == nil {
+		Amount: amount, Memo: in.Memo, TaskID: task, State: bank.Received, Env: b.Env, Method: method, Purpose: purpose}
+	if p, err := b.Store.ByIdem(c.ctx, acct, agent.ID, idem); err == nil {
 		row = p
 	} else if errors.Is(err, pgx.ErrNoRows) {
 		row, created, err = b.Store.Create(c.ctx, base, actor, map[string]any{"request_id": c.ev.RequestID,
@@ -160,6 +195,12 @@ func (c *call) bankPay() {
 	}
 	if !created { // a key that was used before: the stored answer, never a second payment
 		switch {
+		case row.Method.Norm() != method || row.Purpose != purpose:
+			// The key is one payment: the same key for another method or purpose is
+			// a conflict, never a second payment.
+			c.fail(http.StatusConflict, audit.StatusIdempotencyConflict, "idempotency_method_conflict",
+				"idempotency_key was used for a payment with another method or purpose", map[string]any{"payment_id": row.ID})
+			return
 		case row.Fingerprint != fp:
 			c.fail(http.StatusUnprocessableEntity, audit.StatusIdempotencyConflict, "idempotency_conflict", "idempotency_key was used for a different payment",
 				map[string]any{"payment_id": row.ID})
@@ -235,10 +276,10 @@ func (c *call) bankPay() {
 	}
 	c.ext.HoldID = hold.ID
 
-	preq := policy.Request{AgentID: agent.ID, Kind: policy.KindPayment, Tool: BankTool, Payee: in.RecipientID, Network: BankNetwork,
+	preq := policy.Request{AgentID: agent.ID, Kind: policy.KindPayment, Tool: method.Tool(), Payee: in.RecipientID, Network: method.Network(),
 		Amount: amount, TaskID: task, HoldID: hold.ID, Approved: approved}
 	d, ok := c.evaluate(preq, approvalID)
-	c.notePayment(BankNetwork, int64(amount))
+	c.notePayment(method.Network(), int64(amount))
 	if ok {
 		c.noteDecision(d)
 	}
@@ -330,4 +371,22 @@ func refusedStatus(rule string) int {
 		return http.StatusPaymentRequired
 	}
 	return http.StatusForbidden
+}
+
+func methodList() string {
+	var out []string
+	for _, m := range bank.Methods() {
+		out = append(out, string(m))
+	}
+	return strings.Join(out, ", ")
+}
+
+func methodsNeedingPurpose() string {
+	var out []string
+	for _, m := range bank.Methods() {
+		if m.NeedsPurpose() {
+			out = append(out, string(m))
+		}
+	}
+	return strings.Join(out, "/")
 }

@@ -232,7 +232,7 @@ func TestConsoleApprovalsOnTheBankRail(t *testing.T) {
 	if _, err := svc.Poll(ctx); err != nil {
 		t.Fatal(err)
 	}
-	denied, err := svc.Store.ByIdem(ctx, acct, "big-deny")
+	denied, err := svc.Store.ByIdem(ctx, acct, agentID, "big-deny")
 	if err != nil {
 		t.Fatal(err)
 	}

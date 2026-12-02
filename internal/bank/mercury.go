@@ -83,12 +83,38 @@ func classify(err error) error {
 	return err
 }
 
+// sdkMethod maps a method to the SDK's payment method. A method with no
+// mapping is an error, never a silent ACH.
+func sdkMethod(m Method) (mercury.SendMoneyPaymentMethod, error) {
+	switch m.Norm() {
+	case MethodACH:
+		return mercury.SendMoneyPaymentMethodACH, nil
+	case MethodWire:
+		return mercury.SendMoneyPaymentMethodDomesticWire, nil
+	}
+	return "", fmt.Errorf("bank: no Mercury payment method for %q", m)
+}
+
 func (m *Mercury) RequestSend(ctx context.Context, r SendReq) (Request, error) {
+	pm, err := sdkMethod(r.Method)
+	if err != nil {
+		return Request{}, err
+	}
 	p := mercury.PaymentRequestParams{
 		Amount:         float64(r.Cents) / 100,
 		IdempotencyKey: r.IdempotencyKey,
-		PaymentMethod:  mercury.SendMoneyPaymentMethodACH,
+		PaymentMethod:  pm,
 		RecipientID:    r.RecipientID,
+	}
+	if r.Method.NeedsPurpose() {
+		if err := r.Purpose.Validate(); err != nil {
+			return Request{}, fmt.Errorf("%w: %v", ErrRejected, err)
+		}
+		simple := mercury.PostTransactionSendMoneyPurposeSimpleParam{Category: r.Purpose.Category}
+		if info := strings.TrimSpace(r.Purpose.AdditionalInfo); info != "" {
+			simple.AdditionalInfo = mercury.String(info)
+		}
+		p.Purpose = mercury.PostTransactionSendMoneyPurposeParam{Simple: simple}
 	}
 	if r.Note != "" {
 		p.Note = mercury.String(r.Note)

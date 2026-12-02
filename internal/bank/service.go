@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -84,6 +85,17 @@ func (s *Service) HoldLease() time.Duration { return s.holdTTL() }
 // The transaction, when there is one, is the more advanced fact. ok=false
 // means a status Gate does not know: the caller logs it and keeps the state.
 func Target(cur State, req Request, txn *Txn) (to State, ok bool) {
+	return TargetFor(MethodACH, cur, req, txn)
+}
+
+// TargetFor is Target for a payment of the given method. The mapping is the
+// same for every method, with one difference: a settled wire is final, so a
+// status Mercury reports after that is not acted on (the poller stops watching
+// it; this keeps a late read from moving it).
+func TargetFor(m Method, cur State, req Request, txn *Txn) (to State, ok bool) {
+	if cur == Settled && m.ReturnWindow() <= 0 {
+		return cur, true
+	}
 	late := cur == Sent || cur == Settled // money already left: a bad ending is a return
 	if txn != nil {
 		switch txn.Status {
@@ -139,7 +151,7 @@ func (s *Service) effect(ctx context.Context, tx pgx.Tx, p *Payment, to State, c
 		if st, err := s.Ledger.HoldStatusTx(ctx, tx, p.HoldID); err != nil || st != "settled" {
 			return fmt.Errorf("no debit to reverse for payment %s (hold is %q): %v", p.ID, st, err)
 		}
-		memo := "ACH return of bank payment " + p.ID
+		memo := strings.ToUpper(string(p.Method.Norm())) + " return of bank payment " + p.ID
 		if code != "" {
 			memo += " (" + code + ")"
 		}
@@ -205,7 +217,7 @@ func (s *Service) closeCharge(ctx context.Context, tx pgx.Tx, p Payment) error {
 func (s *Service) Hold(ctx context.Context, p Payment) (ledger.Hold, Payment, error) {
 	var h ledger.Hold
 	np, err := s.Store.NoteWith(ctx, p.ID, "gate", map[string]any{"held": true}, Change{}, func(ctx context.Context, tx pgx.Tx, row *Payment) (err error) {
-		h, err = s.Ledger.ReserveTx(ctx, tx, ledger.ReserveReq{AccountID: p.AccountID, Amount: p.Amount, IdemKey: "bank:" + p.IdemKey,
+		h, err = s.Ledger.ReserveTx(ctx, tx, ledger.ReserveReq{AccountID: p.AccountID, Amount: p.Amount, IdemKey: "bank:" + p.AgentID + ":" + p.IdemKey,
 			Kind: ledger.KindPayment, TTL: s.holdTTL(), Memo: "bank payment " + p.RecipientID})
 		if err == nil && h.Status == "active" {
 			row.HoldID = h.ID
@@ -252,7 +264,7 @@ func (s *Service) Move(ctx context.Context, p Payment, to State, actor string, d
 // error leaves the payment as it is: the poller submits again with the same
 // key, which the bank collapses, so a lost answer never pays twice.
 func (s *Service) Submit(ctx context.Context, p Payment) (Payment, error) {
-	req, err := s.Rail.RequestSend(ctx, SendReq{RecipientID: p.RecipientID, Cents: p.Cents(), IdempotencyKey: "ag-" + p.ID, Note: p.Memo})
+	req, err := s.Rail.RequestSend(ctx, SendReq{Method: p.Method, Purpose: p.Purpose, RecipientID: p.RecipientID, Cents: p.Cents(), IdempotencyKey: "ag-" + p.ID, Note: p.Memo})
 	if errors.Is(err, ErrRejected) {
 		np, merr := s.Move(ctx, p, Failed, "mercury", map[string]any{"error": err.Error()}, Change{Rule: "bank_refused"})
 		if merr != nil {
@@ -345,7 +357,7 @@ func (s *Service) step(ctx context.Context, p Payment) (Payment, error) {
 			return p, err
 		}
 	}
-	to, ok := Target(p.State, req, txn)
+	to, ok := TargetFor(p.Method, p.State, req, txn)
 	if !ok {
 		s.log().Warn("bank: unknown status, state kept", "payment", p.ID, "request_status", req.Status, "txn_status", txnStatus(txn))
 		return p, nil
@@ -435,6 +447,9 @@ func (s *Service) Return(ctx context.Context, id, code, actor string) (Payment, 
 	}
 	if p.Env != "sandbox" {
 		return p, fmt.Errorf("payment %s was made on %s, not the sandbox: a return of it must come from the bank", p.ID, p.Env)
+	}
+	if p.Method.ReturnWindow() <= 0 {
+		return p, fmt.Errorf("payment %s is a %s: it has no return window, so a return cannot be simulated (a bad ending comes from the bank as a failed or reversed transaction)", p.ID, p.Method.Norm())
 	}
 	if p.State != Sent && p.State != Settled {
 		return p, fmt.Errorf("payment is %s: only a sent or settled payment can be returned", p.State)
