@@ -281,3 +281,23 @@ func TestMercuryFindRequestStopsPagingOnlyWhenTheOrderIsProven(t *testing.T) {
 		t.Fatalf("an unproven order was cut short: asked %q", *asked)
 	}
 }
+
+// No method is retried inside the Mercury client: the SDK's default is two retries, and a request
+// that may already have arrived is looked up by Gate, never sent again blind.
+func TestMercuryDoesNotRetryAnyMethod(t *testing.T) {
+	for _, m := range []Method{MethodACH, MethodWire, MethodRTP} {
+		var posts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == "POST" {
+				posts.Add(1)
+			}
+			w.WriteHeader(503)
+		}))
+		c, _ := NewMercury(MercuryConfig{BaseURL: srv.URL, AccountID: "acct-1", Token: "dummy-test-token"})
+		_, err := c.RequestSend(context.Background(), SendReq{Method: m, Purpose: Purpose{Category: "vendor", AdditionalInfo: "x"}, RecipientID: "r", Cents: 100, IdempotencyKey: "k"})
+		srv.Close()
+		if err == nil || posts.Load() != 1 {
+			t.Fatalf("%s: err %v, %d requests sent, want one", m, err, posts.Load())
+		}
+	}
+}

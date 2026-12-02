@@ -55,6 +55,15 @@ func newBankService(f mercuryFlags, pool *pgxpool.Pool, led *ledger.Postgres, ag
 	if bank.IsSandbox(*f.baseURL) {
 		env = "sandbox"
 	}
+	// Payments an older binary left after the migration (no tag history) are marked, once, at start.
+	mctx, mcancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer mcancel()
+	store := bank.NewStore(pool)
+	if n, err := store.MarkUntagged(mctx); err != nil {
+		log.Warn("bank: could not mark untagged payments", "err", err)
+	} else if n > 0 {
+		log.Warn("bank: payments with no tag history are held with an alarm until resolved (agentgate bank resolve)", "count", n)
+	}
 	// Say at start whether real-time payments are possible on this account.
 	ectx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -63,7 +72,7 @@ func newBankService(f mercuryFlags, pool *pgxpool.Pool, led *ledger.Postgres, ag
 	} else {
 		log.Info("mercury rtp eligibility", "can_send_real_time_payments", ok)
 	}
-	return &bank.Service{Env: env, Store: bank.NewStore(pool), Rail: rail, Ledger: led, Charges: ag, Approvals: q.Store, Log: log}, nil
+	return &bank.Service{Env: env, Store: store, Rail: rail, Ledger: led, Charges: ag, Approvals: q.Store, Log: log}, nil
 }
 
 // bankCmd: bank list | show <payment_id> | simulate-return <payment_id> [--code R01].
@@ -127,6 +136,9 @@ func bankCmd(ctx context.Context, args []string, stdout io.Writer) error {
 			return err
 		}
 		purpose := ""
+		if p.Untagged {
+			purpose += "untagged  filed before requests carried a tag: it cannot be looked up, so nothing is resent; resolve it by hand\n"
+		}
 		if p.SubmitUnconfirmed {
 			purpose += "submission unconfirmed: the bank gave no clear answer; the payment stays held and Gate asks the bank before anything is sent again\n"
 		}

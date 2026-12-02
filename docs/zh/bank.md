@@ -60,13 +60,9 @@ wire 不可能出现的状态：从 `settled` 到 `returned`（到达 `returned`
 
 **已知的取舍：** Gate 在 wire 变为 `settled` 后就不再观察它，所以此后才失败或被召回的 wire 不会被发现，需要到银行手动核对。
 
-## 实时支付（RTP）
+## 银行没有给出明确答复时
 
-RTP 就是 `method: "rtp"` 的付款：工具 `mercury/rtp`，网络 `rtp`，有自己的登记项，收款方白名单、预算和审批规则与其他方式相同。它不需要 `purpose`。它与 wire 共用同一条流程，但不共用同一套假设：它即时到账、不可撤销，所以 Gate 用最严的方式解读它的状态。
-
-**它需要什么。** 付款账户必须是 Mercury 合作银行（Column N.A.）提供的、能发 RTP 的账户：Mercury 在账户上用 `canSendRealTimePayments` 报告。收款方的银行也必须支持 RTP 或 FedNow。Gate 在启动时读取这个标志（日志写 `mercury rtp eligibility`），之后答案超过十分钟就重新读取。如果刷新不了，上一次的答案最多再用一小时，之后这个标志算作未知。标志为 false 时，`rtp` 仍然登记在册，但请求会被 `403 rtp_not_eligible` 拒绝：不冻结资金，也不调用 Mercury。标志未知时，返回 `503 rtp_eligibility_unknown`。已批准的 RTP 在提交之前会再检查一次资格；如果账户已经失去资格，付款以规则 `rtp_not_eligible` 结束为 `failed`。如果 Mercury 以 4xx 拒绝请求（例如收款方银行两者都不支持），付款以规则 `rtp_refused` 结束为 `failed`。
-
-**超时规则。** 对 Mercury 的请求如果没有得到明确答复（超时、5xx、连接中断、进程崩溃），绝不当成“没付”，也绝不改用别的方式（包括 ACH）。每个 RTP 请求都把它的幂等键（`ag-<付款 id>`）放在外部备注里，Mercury 在查询时会原样返回。请求发出之前，付款先被标为“未确认”并提交，所以崩溃也丢不了这个标记；只有得到明确答复，或者在银行那边找到了这个请求，标记才会清除。标记存在时，`agentgate bank show` 会写明，资金继续冻结。下一次轮询，Gate 按这个标记向 Mercury 查请求：
+**超时规则。** 对 Mercury 的请求如果没有得到明确答复（超时、5xx、连接中断、进程崩溃），绝不当成“没付”，也绝不改用别的方式。每个请求都把它的幂等键（`ag-<付款 id>`）放在外部备注里，Mercury 在查询时会原样返回。请求发出之前，付款先被标为“未确认”并提交，付款链里会多一个 `submit_attempt` 事件，所以崩溃也丢不了这个标记，第一次尝试结果不明时也留有痕迹；只有得到明确答复，或者在银行那边找到了这个请求，标记才会清除。标记存在时，`agentgate bank show` 会写明，资金继续冻结。下一次轮询，Gate 按这个标记向 Mercury 查请求：
 
 - **找到：** 恰好一个请求带这个标记，付款从那里继续。
 - **没找到：** Gate 用同一个幂等键、同一种方式把同一个请求再发一次，所以 Mercury 不会收两次。
@@ -78,7 +74,21 @@ RTP 就是 `method: "rtp"` 的付款：工具 `mercury/rtp`，网络 `rtp`，有
 
 **手动结束被冻结的付款。** 到银行核对过的人运行 `agentgate bank resolve <payment_id> --adopt <mercury_request_id> --by <姓名>` 或 `--fail --by <姓名>`。`--adopt` 会读取这个请求，方式、收款方、金额与付款不符，或者带着别的付款的标记，就拒绝。`--fail` 把付款结束为 `failed` 并释放冻结。两者都以 `human:<姓名>` 写入付款链和审计。
 
-**第一笔实盘 RTP。** 依赖查询之前，先确认 Mercury 对 RTP 接受并返回 `externalMemo`：目前只在沙盒里用 ACH 请求验证过，没有用 RTP 验证，因为沙盒里没有任何 RTP 能走完。确认之前，未确认的 RTP 会以警报交给人处理。
+**第一笔实盘 RTP。** 依赖查询之前，先确认 Mercury 对 RTP 接受并返回 `externalMemo`：目前只在沙盒里用 ACH 和 wire 请求验证过，没有用 RTP 验证，因为沙盒里没有任何 RTP 能走完。确认之前，未确认的 RTP 会以警报交给人处理。
+
+**标记对收款方可见。** 它放在 `externalMemo` 里，Mercury 会把它显示给收款方，所以收款方能看到付款上的 `ag-<付款 id>`。它不含任何别的数据。已在沙盒里验证：Mercury 对 ACH 和 wire 请求都接受这个标记，并原样返回。
+
+**在有标记之前提交的付款。** 标记出现之前，ACH 和 wire 的请求既没有标记，也没有未确认标志。标记引入时正在等待提交请求的付款会被标为“未标记”。Gate 查不到它，所以绝不重发，也绝不把相似的请求当成它的：它会被冻结，并发出警报 `untagged_payment`，由人用 `agentgate bank resolve` 结束。这只适用于已有的付款记录。Gate 启动时也会标记这类付款：某个旧版本在迁移之后又创建了付款的情况。这个标记是幂等的，只碰没有标记历史的付款。
+
+各方式自己的部分不变。ACH 保留退回窗口。发出之后失败或被冲回的 ACH 和 wire，仍然以 `returned` 结束并退款（“发出后不退款”的规则及其警报只属于 RTP）。
+
+## 实时支付（RTP）
+
+RTP 就是 `method: "rtp"` 的付款：工具 `mercury/rtp`，网络 `rtp`，有自己的登记项，收款方白名单、预算和审批规则与其他方式相同。它不需要 `purpose`。它与 wire 共用同一条流程，但不共用同一套假设：它即时到账、不可撤销，所以 Gate 用最严的方式解读它的状态。
+
+**它需要什么。** 付款账户必须是 Mercury 合作银行（Column N.A.）提供的、能发 RTP 的账户：Mercury 在账户上用 `canSendRealTimePayments` 报告。收款方的银行也必须支持 RTP 或 FedNow。Gate 在启动时读取这个标志（日志写 `mercury rtp eligibility`），之后答案超过十分钟就重新读取。如果刷新不了，上一次的答案最多再用一小时，之后这个标志算作未知。标志为 false 时，`rtp` 仍然登记在册，但请求会被 `403 rtp_not_eligible` 拒绝：不冻结资金，也不调用 Mercury。标志未知时，返回 `503 rtp_eligibility_unknown`。已批准的 RTP 在提交之前会再检查一次资格；如果账户已经失去资格，付款以规则 `rtp_not_eligible` 结束为 `failed`。如果 Mercury 以 4xx 拒绝请求（例如收款方银行两者都不支持），付款以规则 `rtp_refused` 结束为 `failed`。
+
+**超时规则。** 所有方式（ACH、wire 和 RTP）用同一条规则：见上面的“银行没有给出明确答复时”。对 RTP 它最重要，因为钱发出去就收不回来。
 
 **状态。** 到 `sent` 之前与 wire 相同：发出前失败，结果是 `failed`。之后：
 
@@ -132,6 +142,8 @@ token 不会被记录或保存。它应当是只能“请求付款”、不能�
 - 已批准的 ACH 在 Mercury 一直是 `pending`，所以 Gate 把它停在 `bank_approved`，没有到 `sent` 或 `settled`。
 - 已批准的国内 wire 在 Mercury 以一个笼统的错误失败。Gate 把它记为 `failed` 并释放冻结。
 - 第一笔还在待批时，第二笔相同请求没有触发 24 小时拦截。
+- 一笔经 Gate 提交的 ACH 请求，带着标记被 Mercury 接受，并且 Mercury 把这个标记作为请求的备注原样返回。
+- 一笔经 Gate 提交的 wire 请求，把标记放在 `externalMemo` 里被 Mercury 接受，并且 Mercury 把这个标记作为请求的备注原样返回。
 - 沙盒账户的 `canSendRealTimePayments` 为 `true`，但 Mercury 拒绝了发往沙盒 RTP 测试收款方的 RTP（“收款方的路由号不支持实时支付”）。Gate 以规则 `rtp_refused` 把它记为 `failed`，并释放冻结。沙盒里没有任何一笔 RTP 走完。
 
 所以 `sent` 和 `settled` 目前只有自动化测试覆盖。
@@ -158,5 +170,7 @@ Mercury 不允许创建 API token 的用户批准该 token 发起的请求，必
 **IP 白名单。** Mercury 只对直接付款（`createTransaction`）要求来源 IP 在 token 白名单上，因为它跳过审批。Gate 用的是申请路径（`request-send-money`），它的控制是 Mercury 后台的审批，不需要固定出口 IP，所以不需要代理。`AG_MERCURY_PROXY` 只在 Gate 将来改用直接付款时才有关系。上线时按真实的 token 和 Gate 实际调用的接口确认。
 
 **第二位审批人。** 生产环境需要第二位有批准权限的 Mercury 用户，见上。
+
+**部署。** 迁移 `0023` 和 `0024` 运行之前，先把旧版本排空：不给请求打标记的网关，在迁移之后不能再创建 ACH 或 wire 付款。如果它还在创建，留下的付款就没有标记历史。Gate 启动时会标记这些记录（见上），它们会被冻结并发出警报，直到有人手动处理。
 
 离开沙盒是一次有意的改动：base URL 必须明确设置，日志会写 `NOT the sandbox`，`simulate-return` 仍然会被拒绝。

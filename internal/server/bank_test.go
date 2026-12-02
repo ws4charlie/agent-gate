@@ -207,7 +207,7 @@ func TestBankAllowedWaitsForBankApproval(t *testing.T) {
 	if code, _ = b.pay(rcpt, "12.35", "k1"); code != http.StatusUnprocessableEntity {
 		t.Fatalf("different body, same key: %d", code)
 	}
-	wantChain(t, b.chain(id), ">awaiting_bank_approval", "awaiting_bank_approval>awaiting_bank_approval")
+	wantChain(t, b.chain(id), ">awaiting_bank_approval", "awaiting_bank_approval>awaiting_bank_approval", "awaiting_bank_approval>awaiting_bank_approval")
 	// The agent can read its payment; another account cannot.
 	req, _ := http.NewRequest(http.MethodGet, b.gw.URL+"/v1/bank/payments/"+id, nil)
 	req.Header.Set("Authorization", "Bearer "+b.secret)
@@ -251,7 +251,7 @@ func TestBankOverThresholdWaitsForGateHumanThenSubmitsOnce(t *testing.T) {
 	if b.fake.Sent != 1 || b.fake.Calls != 1 {
 		t.Fatalf("submitted %d times (%d calls)", b.fake.Sent, b.fake.Calls)
 	}
-	wantChain(t, b.chain(id), ">awaiting_gate_approval", "awaiting_gate_approval>awaiting_bank_approval", "awaiting_bank_approval>awaiting_bank_approval")
+	wantChain(t, b.chain(id), ">awaiting_gate_approval", "awaiting_gate_approval>awaiting_bank_approval", "awaiting_bank_approval>awaiting_bank_approval", "awaiting_bank_approval>awaiting_bank_approval")
 	evs, _ := b.svc.Store.Events(context.Background(), id)
 	if evs[3].Actor != "gate-approver:alice" || evs[0].Actor != "agent:"+b.payment(id).AgentID {
 		t.Fatalf("actors %q %q", evs[0].Actor, evs[3].Actor)
@@ -301,11 +301,11 @@ func TestBankPollerSendsAndSettles(t *testing.T) {
 	if b.payment(id).State != bank.Settled {
 		t.Fatalf("state %s", b.payment(id).State)
 	}
-	wantChain(t, b.chain(id), ">awaiting_bank_approval", "awaiting_bank_approval>awaiting_bank_approval",
+	wantChain(t, b.chain(id), ">awaiting_bank_approval", "awaiting_bank_approval>awaiting_bank_approval", "awaiting_bank_approval>awaiting_bank_approval",
 		"awaiting_bank_approval>bank_approved", "bank_approved>sent", "sent>settled")
 	evs, _ := b.svc.Store.Events(context.Background(), id)
-	if !strings.Contains(evs[4].Detail, "user-2") { // the Mercury approver is in the chain
-		t.Fatalf("no Mercury reviewer in %s", evs[4].Detail)
+	if !strings.Contains(evs[5].Detail, "user-2") { // the Mercury approver is in the chain
+		t.Fatalf("no Mercury reviewer in %s", evs[5].Detail)
 	}
 	if len(b.auditStatuses(id)) != len(evs) {
 		t.Fatalf("audit %v", b.auditStatuses(id))
@@ -320,7 +320,7 @@ func TestBankSkippedAheadStillWritesEveryStep(t *testing.T) {
 	b.fake.SetRequest("req-1", bank.ReqApproved)
 	b.fake.SetTxn("req-1", bank.TxnSent, true)
 	b.poll()
-	wantChain(t, b.chain(m["payment_id"].(string)), ">awaiting_bank_approval", "awaiting_bank_approval>awaiting_bank_approval",
+	wantChain(t, b.chain(m["payment_id"].(string)), ">awaiting_bank_approval", "awaiting_bank_approval>awaiting_bank_approval", "awaiting_bank_approval>awaiting_bank_approval",
 		"awaiting_bank_approval>bank_approved", "bank_approved>sent", "sent>settled")
 }
 
@@ -428,9 +428,9 @@ func TestBankReturnReversesLedgerAndBudget(t *testing.T) {
 	if err := b.led.Audit(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	wantChain(t, b.chain(id), ">awaiting_bank_approval", "awaiting_bank_approval>awaiting_bank_approval",
+	wantChain(t, b.chain(id), ">awaiting_bank_approval", "awaiting_bank_approval>awaiting_bank_approval", "awaiting_bank_approval>awaiting_bank_approval",
 		"awaiting_bank_approval>bank_approved", "bank_approved>sent", "sent>settled", "settled>returned")
-	if got := b.auditStatuses(id); got[len(got)-1] != "bank_returned" || len(got) != 8 {
+	if got := b.auditStatuses(id); got[len(got)-1] != "bank_returned" || len(got) != 9 {
 		t.Fatalf("audit %v", got)
 	}
 	evs, _ := b.svc.Store.Events(context.Background(), id)

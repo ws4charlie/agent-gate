@@ -31,6 +31,8 @@ type Fake struct {
 	Finds   int
 	// Strangers are requests the lookup reports as untagged look-alikes.
 	Strangers []Request
+	// FindDelay holds the next FindRequest call for this long (once), honouring its context.
+	FindDelay time.Duration
 	// Delay holds every RequestSend call for this long, to let a second sender arrive.
 	Delay time.Duration
 	// NoRTP makes the account ineligible to send real-time payments.
@@ -45,19 +47,30 @@ func (f *Fake) CanSend(_ context.Context, m Method) (bool, error) {
 }
 
 // FindRequest implements Finder, by the idempotency key the request was filed under.
-func (f *Fake) FindRequest(_ context.Context, r SendReq, _ time.Time) (Found, error) {
+func (f *Fake) FindRequest(ctx context.Context, r SendReq, _ time.Time) (Found, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
+	d := f.FindDelay
+	f.FindDelay = 0
 	f.Finds++
-	if f.FindErr != nil {
-		return Found{}, f.FindErr
+	// The answer is what the bank had when the lookup started; a delay is the answer being slow to
+	// come back, so by then it can be stale.
+	out, err := Found{}, f.FindErr
+	if err == nil {
+		out.Unmatched = append([]Request(nil), f.Strangers...)
+		if id, ok := f.byKey[r.IdempotencyKey]; ok {
+			c := *f.requests[id]
+			out.Exact = &c
+		}
 	}
-	out := Found{Unmatched: append([]Request(nil), f.Strangers...)}
-	if id, ok := f.byKey[r.IdempotencyKey]; ok {
-		c := *f.requests[id]
-		out.Exact = &c
+	f.mu.Unlock()
+	if d > 0 {
+		select {
+		case <-time.After(d):
+		case <-ctx.Done():
+			return Found{}, ctx.Err()
+		}
 	}
-	return out, nil
+	return out, err
 }
 
 func NewFake() *Fake {

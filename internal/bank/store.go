@@ -39,8 +39,10 @@ type Payment struct {
 	alarmNow      bool // set by the change that raises the alarm, for its audit row
 	// ResendBlocked: the bank refused a resend that may duplicate an earlier request, so nothing
 	// more is sent for this payment; a person resolves it. LastLookupAt is when the bank was last asked.
-	ResendBlocked        bool
-	LastLookupAt         *time.Time
+	ResendBlocked bool
+	LastLookupAt  *time.Time
+	// Untagged: filed before requests carried a tag, so it cannot be looked up (see migration 0023).
+	Untagged             bool
 	Purpose              Purpose
 	CreatedAt, UpdatedAt time.Time
 	SentAt               *time.Time
@@ -81,14 +83,14 @@ func (s *Store) SetClock(f func() time.Time) { s.now.Store(&f) }
 func (s *Store) at() time.Time { return (*s.now.Load())().UTC().Truncate(time.Microsecond) }
 
 const cols = `id, account_id, agent_id, idem_key, fingerprint, recipient_id, amount_nanos, memo, task_id, state, rule,
-	hold_id, mercury_request_id, mercury_txn_id, created_at, updated_at, sent_at, bank_env, method, purpose_category, purpose_info, duplicate_override, submit_unconfirmed, unconfirmed_at, alarm, alarm_at, resend_blocked, last_lookup_at`
+	hold_id, mercury_request_id, mercury_txn_id, created_at, updated_at, sent_at, bank_env, method, purpose_category, purpose_info, duplicate_override, submit_unconfirmed, unconfirmed_at, alarm, alarm_at, resend_blocked, last_lookup_at, untagged`
 
 func scan(row pgx.Row) (Payment, error) {
 	var p Payment
 	var amt int64
 	var st, method string
 	err := row.Scan(&p.ID, &p.AccountID, &p.AgentID, &p.IdemKey, &p.Fingerprint, &p.RecipientID, &amt, &p.Memo, &p.TaskID, &st,
-		&p.Rule, &p.HoldID, &p.RequestID, &p.TxnID, &p.CreatedAt, &p.UpdatedAt, &p.SentAt, &p.Env, &method, &p.Purpose.Category, &p.Purpose.AdditionalInfo, &p.DuplicateOverride, &p.SubmitUnconfirmed, &p.UnconfirmedAt, &p.Alarm, &p.AlarmAt, &p.ResendBlocked, &p.LastLookupAt)
+		&p.Rule, &p.HoldID, &p.RequestID, &p.TxnID, &p.CreatedAt, &p.UpdatedAt, &p.SentAt, &p.Env, &method, &p.Purpose.Category, &p.Purpose.AdditionalInfo, &p.DuplicateOverride, &p.SubmitUnconfirmed, &p.UnconfirmedAt, &p.Alarm, &p.AlarmAt, &p.ResendBlocked, &p.LastLookupAt, &p.Untagged)
 	p.Amount, p.State, p.Method = money.Nanos(amt), State(st), Method(method)
 	return p, err
 }
@@ -160,10 +162,10 @@ func (s *Store) Create(ctx context.Context, p Payment, actor string, detail map[
 		return Payment{}, false, err
 	}
 	defer tx.Rollback(ctx)
-	tag, err := tx.Exec(ctx, `INSERT INTO bank_payments (`+cols+`) VALUES (`+placeholders(28)+`)
+	tag, err := tx.Exec(ctx, `INSERT INTO bank_payments (`+cols+`) VALUES (`+placeholders(29)+`)
 		ON CONFLICT (account_id, agent_id, idem_key) DO NOTHING`,
 		p.ID, p.AccountID, p.AgentID, p.IdemKey, p.Fingerprint, p.RecipientID, int64(p.Amount), p.Memo, p.TaskID, string(p.State), p.Rule,
-		p.HoldID, p.RequestID, p.TxnID, p.CreatedAt, p.UpdatedAt, p.SentAt, p.Env, string(p.Method), p.Purpose.Category, p.Purpose.AdditionalInfo, p.DuplicateOverride, p.SubmitUnconfirmed, p.UnconfirmedAt, p.Alarm, p.AlarmAt, p.ResendBlocked, p.LastLookupAt)
+		p.HoldID, p.RequestID, p.TxnID, p.CreatedAt, p.UpdatedAt, p.SentAt, p.Env, string(p.Method), p.Purpose.Category, p.Purpose.AdditionalInfo, p.DuplicateOverride, p.SubmitUnconfirmed, p.UnconfirmedAt, p.Alarm, p.AlarmAt, p.ResendBlocked, p.LastLookupAt, p.Untagged)
 	if err != nil {
 		return Payment{}, false, err
 	}
@@ -174,7 +176,7 @@ func (s *Store) Create(ctx context.Context, p Payment, actor string, detail map[
 		old, err := scan(tx.QueryRow(ctx, `SELECT `+cols+` FROM bank_payments WHERE account_id=$1 AND agent_id=$2 AND idem_key=$3`, p.AccountID, p.AgentID, p.IdemKey))
 		return old, false, err
 	}
-	if err := writeEvent(ctx, tx, p, "", p.State, actor, js(stamped(p, detail)), p.CreatedAt); err != nil {
+	if err := writeEvent(ctx, tx, p, "", p.State, actor, js(stamped(p, withTag(detail))), p.CreatedAt); err != nil {
 		return Payment{}, false, err
 	}
 	return p, true, tx.Commit(ctx)
@@ -411,6 +413,43 @@ func (s *Store) Lease(ctx context.Context, id string, ttl time.Duration) (token 
 func (s *Store) Unlease(ctx context.Context, id, token string) error {
 	_, err := s.pool.Exec(ctx, `UPDATE bank_payments SET submit_lease_until=NULL, submit_lease_token='' WHERE id=$1 AND submit_lease_token=$2`, id, token)
 	return err
+}
+
+// withTag stamps the creation event of a payment made by code that tags its requests. A payment
+// whose first event lacks it was made by an older binary and has no tag history.
+func withTag(m map[string]any) map[string]any {
+	out := map[string]any{"tagged": true}
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+// MarkUntagged marks, as migration 0023 did, the ACH and wire payments that are waiting for their
+// request and have no tag history: made by a binary that did not tag its requests (one that kept
+// running after the migration, during a rolling deploy). Run at gateway start. It is idempotent
+// and touches only such rows: a payment made by tagging code has "tagged" on its first event, an
+// RTP payment was always tagged, and a payment already marked is skipped. It returns how many it marked.
+func (s *Store) MarkUntagged(ctx context.Context) (int, error) {
+	tag, err := s.pool.Exec(ctx, `UPDATE bank_payments p
+		SET untagged = true, submit_unconfirmed = true, unconfirmed_at = COALESCE(unconfirmed_at, $1)
+		WHERE p.method <> 'rtp' AND p.state = 'awaiting_bank_approval' AND p.mercury_request_id = ''
+		  AND NOT p.untagged
+		  AND NOT EXISTS (SELECT 1 FROM bank_payment_events e WHERE e.payment_id = p.id AND e.seq = 1 AND e.detail LIKE '%"tagged":true%')`, s.at())
+	if err != nil {
+		return 0, err
+	}
+	return int(tag.RowsAffected()), nil
+}
+
+// RenewLease extends the lease to ttl from now, but only for the holder of token, and only while
+// the payment is still leased to it. false means it was lost: the caller must not send.
+func (s *Store) RenewLease(ctx context.Context, id, token string, ttl time.Duration) (bool, error) {
+	tag, err := s.pool.Exec(ctx, `UPDATE bank_payments SET submit_lease_until=$3 WHERE id=$1 AND submit_lease_token=$2`, id, token, s.at().Add(ttl))
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
 // TouchLookup records that the bank was just asked about this payment's request.

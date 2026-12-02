@@ -146,13 +146,9 @@ func (m *Mercury) RequestSend(ctx context.Context, r SendReq) (Request, error) {
 	if r.Note != "" {
 		p.Note = mercury.String(r.Note)
 	}
-	var opts []option.RequestOption
-	if r.Method.Irrevocable() {
-		// The SDK retries a failed call twice by default (three attempts of up to the client timeout
-		// each). An irrevocable send is retried by the poller, after a lookup, and by nobody else.
-		opts = append(opts, option.WithMaxRetries(0))
-	}
-	res, err := m.c.Payments.Request(ctx, m.account, p, opts...)
+	// The SDK retries a failed call twice by default (three attempts of up to the client timeout each).
+	// A request is retried by the poller, after a lookup, and by nobody else.
+	res, err := m.c.Payments.Request(ctx, m.account, p, option.WithMaxRetries(0))
 	if err != nil {
 		return Request{}, classify(err)
 	}

@@ -126,6 +126,14 @@ func (m Method) Network() string { return string(m.Norm()) }
 // NeedsPurpose reports whether a request by this method must carry a purpose.
 func (m Method) NeedsPurpose() bool { return methods[m.Norm()].NeedsPurpose }
 
+// RefusedRule is the rule of a payment the bank refused outright on its first, clean attempt.
+func (m Method) RefusedRule() string {
+	if m.Norm() == MethodRTP {
+		return "rtp_refused"
+	}
+	return "bank_refused"
+}
+
 // Irrevocable reports whether a sent payment of this method cannot be called back.
 func (m Method) Irrevocable() bool { return methods[m.Norm()].Irrevocable }
 
