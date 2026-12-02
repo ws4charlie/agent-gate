@@ -43,6 +43,7 @@ Read more about each part. Each page takes a minute or two:
 | [Tools](docs/tools.md) | Controls tool access and screens what comes back |
 | [Payments](docs/payments.md) | Pays for tools in USDC, trusting the chain over the tool |
 | [Bank rail](docs/bank.md) | Pays bank recipients by ACH through Mercury (sandbox), queued for human approval |
+| [Cards](docs/cards.md) | Issues and registers Mercury cards, approves purchases first, matches spend afterwards |
 | [Runs](docs/runs.md) | Groups one job's steps so you can read or stop them together |
 | [Console](docs/console.md) | A local page to watch agents, change their limits and run tasks |
 | [Console API](docs/console-api.md) | The product console's read API: OIDC sign-in, roles, one tenant's data only |

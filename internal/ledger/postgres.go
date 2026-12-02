@@ -523,9 +523,14 @@ func (p *Postgres) Reconcile(ctx context.Context, lookup UsageLookup, now time.T
 	// A hold owned by a bank payment that is not final belongs to the bank
 	// poller, which is the only thing that settles or releases it: a lease
 	// running out must never free money while the bank may still send it.
+	// Likewise the marker hold of a card purchase that has not ended belongs to
+	// the card reconciler: freeing it would give the budget back while the
+	// swipe may still come.
 	rows, err := p.pool.Query(ctx, `SELECT id FROM holds WHERE status='active' AND expires_at <= $1
 		AND NOT EXISTS (SELECT 1 FROM bank_payments b WHERE b.hold_id = holds.id
 			AND b.state NOT IN ('refused','cancelled','failed','returned'))
+		AND NOT EXISTS (SELECT 1 FROM card_purchases c WHERE c.hold_id = holds.id
+			AND c.state IN ('received','awaiting_gate_approval','expected'))
 		ORDER BY expires_at, id LIMIT 10000`, now.UTC())
 	if err != nil {
 		return Report{}, err
