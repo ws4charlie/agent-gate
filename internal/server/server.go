@@ -547,32 +547,18 @@ func (c *call) reserve(amount money.Nanos, idem string, claim bool, ttl time.Dur
 	// Claim the key. ledger.Reserve replays the first hold for a used key and
 	// cannot say "this is a duplicate", so the gateway keeps its own claim row,
 	// which also remembers the original request id for the 409 body.
-	if claim {
-		tag, err := s.Pool.Exec(rctx, `INSERT INTO gateway_requests (account_id, idem_key, request_id) VALUES ($1,$2,$3)
-			ON CONFLICT DO NOTHING`, c.ev.AccountID, idem, c.ev.RequestID)
-		if err != nil {
-			s.Log.Error("claim", "err", err)
-			c.fail(http.StatusInternalServerError, audit.StatusInternal, "internal_error", "internal error", nil)
-			return ledger.Hold{}, false
-		}
-		if tag.RowsAffected() == 0 {
-			var orig string
-			_ = s.Pool.QueryRow(rctx, `SELECT request_id FROM gateway_requests WHERE account_id=$1 AND idem_key=$2`,
-				c.ev.AccountID, idem).Scan(&orig)
-			c.fail(http.StatusConflict, audit.StatusDuplicate, "duplicate_request", "this Idempotency-Key was already used",
-				map[string]any{"original_request_id": orig})
-			return ledger.Hold{}, false
-		}
+	if claim && !c.claimKey(rctx, idem) {
+		return ledger.Hold{}, false
 	}
 	unclaim := func() {
 		if !claim {
 			return
 		}
-		_, _ = s.Pool.Exec(context.WithoutCancel(rctx), `DELETE FROM gateway_requests WHERE account_id=$1 AND idem_key=$2 AND request_id=$3`,
-			c.ev.AccountID, idem, c.ev.RequestID)
+		_, _ = s.Pool.Exec(context.WithoutCancel(rctx), `DELETE FROM gateway_requests WHERE account_id=$1 AND agent_id=$2 AND idem_key=$3 AND request_id=$4`,
+			c.ev.AccountID, c.agent.ID, idem, c.ev.RequestID)
 	}
 
-	hold, err := s.Ledger.Reserve(rctx, ledger.ReserveReq{AccountID: c.ev.AccountID, Amount: amount, IdemKey: idem,
+	hold, err := s.Ledger.Reserve(rctx, ledger.ReserveReq{AccountID: c.ev.AccountID, Amount: amount, IdemKey: c.holdKey(idem, !claim),
 		Kind: c.holdKind(), TTL: ttl, Memo: string(c.holdKind()) + " " + c.ev.Model})
 	switch {
 	case err == nil && hold.Status != "active":

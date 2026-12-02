@@ -20,9 +20,8 @@ import (
 //
 // A table may be listed here only with a one-line reason.
 var idemKeyAllowed = map[string]string{
-	"gateway_requests":    "account-wide claim row of the model and x402 routes; a reused key answers 409 with the first request id and replays nothing (follow-up: key it per agent)",
 	"card_issue_requests": "keys of the operator CLI `card issue --idempotency-key`: no agent sends them, there is no agent to key by",
-	"holds":               "ledger key space (I4), account-wide; keys here are built by the callers, and the bank builds its own per agent",
+	"holds":               "the key string carries the agent: the model, x402, bank and card callers build it as <rail>:<len agent>:<agent>:<len key>:<key> (TestModelKeyIsPerAgent, TestPaymentKeyIsPerAgent, TestBankKeyIsPerAgent*)",
 	"ledger_entries":      "ledger entries are keyed by their hold's key (I4), never by a client key",
 }
 

@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/ws4charlie/agent-gate/internal/agents"
 	"github.com/ws4charlie/agent-gate/internal/approval"
 	"github.com/ws4charlie/agent-gate/internal/audit"
@@ -58,6 +60,65 @@ func (c *call) idemKey() (string, bool) {
 		idem = "gen-" + c.ev.RequestID
 	}
 	return idem, true
+}
+
+// gatewayHoldKey is the ledger key of a model, tool or payment hold: it names the agent, so two
+// agents of one account that send the same Idempotency-Key get two holds. Length-prefixed, so ids
+// that contain ":" cannot make two different (agent, key) pairs build the same string.
+func gatewayHoldKey(agentID, idem string) string {
+	return fmt.Sprintf("gw:%d:%s:%d:%s", len(agentID), agentID, len(idem), idem)
+}
+
+// claimKey claims (account, agent, key) for this request. It answers 409 duplicate_request, with
+// the first request's id, and returns false, when this agent used the key before. A claim row
+// written before migration 0024 (or by an old replica during a rolling deploy) has no agent: it
+// counts as this agent's only if its request is this agent's (its audit row or its approval),
+// and is ignored otherwise.
+func (c *call) claimKey(ctx context.Context, idem string) bool {
+	s, acct, ag := c.s, c.agent.AccountID, c.agent.ID
+	dup := func(orig string) bool {
+		c.fail(http.StatusConflict, audit.StatusDuplicate, "duplicate_request", "this Idempotency-Key was already used",
+			map[string]any{"original_request_id": orig})
+		return false
+	}
+	var orig string
+	err := s.Pool.QueryRow(ctx, `SELECT g.request_id FROM gateway_requests g
+		WHERE g.account_id=$1 AND g.agent_id='' AND g.idem_key=$2
+		  AND (EXISTS (SELECT 1 FROM audit_events a WHERE a.request_id=g.request_id AND a.agent_id=$3)
+		    OR EXISTS (SELECT 1 FROM approvals p WHERE p.request_id=g.request_id AND p.agent_id=$3))`, acct, idem, ag).Scan(&orig)
+	if err == nil {
+		return dup(orig)
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		s.Log.Error("claim", "err", err)
+		c.fail(http.StatusInternalServerError, audit.StatusInternal, "internal_error", "internal error", nil)
+		return false
+	}
+	tag, err := s.Pool.Exec(ctx, `INSERT INTO gateway_requests (account_id, agent_id, idem_key, request_id) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`,
+		acct, ag, idem, c.ev.RequestID)
+	if err != nil {
+		s.Log.Error("claim", "err", err)
+		c.fail(http.StatusInternalServerError, audit.StatusInternal, "internal_error", "internal error", nil)
+		return false
+	}
+	if tag.RowsAffected() == 0 {
+		_ = s.Pool.QueryRow(ctx, `SELECT request_id FROM gateway_requests WHERE account_id=$1 AND agent_id=$2 AND idem_key=$3`, acct, ag, idem).Scan(&orig)
+		return dup(orig)
+	}
+	return true
+}
+
+// holdKey is the key to reserve under. An approved replay finds the hold its approval parked,
+// under whatever key that hold was made with: a request queued before holds were keyed per
+// agent keeps its raw-key hold, and is neither orphaned nor held twice.
+func (c *call) holdKey(idem string, approvedReplay bool) string {
+	if approvedReplay && c.ext.HoldID != "" {
+		var k string
+		if err := c.s.Pool.QueryRow(c.ctx, `SELECT idem_key FROM holds WHERE id=$1 AND account_id=$2`, c.ext.HoldID, c.agent.AccountID).Scan(&k); err == nil {
+			return k
+		}
+	}
+	return gatewayHoldKey(c.agent.ID, idem)
 }
 
 func bodyHash(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
