@@ -8,6 +8,8 @@ import (
 
 	"github.com/ws4charlie/agent-gate/internal/agents"
 	"github.com/ws4charlie/agent-gate/internal/approval"
+	"github.com/ws4charlie/agent-gate/internal/mcp"
+	"github.com/ws4charlie/agent-gate/internal/money"
 	"github.com/ws4charlie/agent-gate/internal/policy"
 	"github.com/ws4charlie/agent-gate/internal/server"
 )
@@ -177,6 +179,90 @@ func TestApprovedReplayKeepsALegacyHold(t *testing.T) {
 	got, _ := e.srv.Approvals.Get(context.Background(), m["approval_id"].(string))
 	if got.Status != approval.Consumed {
 		t.Fatalf("status %s", got.Status)
+	}
+	e.noActiveHolds()
+}
+
+// The same, on the payment route.
+func TestPaymentApprovedReplayKeepsALegacyHold(t *testing.T) {
+	p := newPayEnv(t)
+	p.setScope(func(s *policy.Scope) {
+		s.Payees = []string{p.payTo.Hex()}
+		s.ApprovalThreshold = policy.Limit(5_000_000)
+	})
+	code, m, _ := p.pay("echo", "legacy-pay")
+	if code != 202 {
+		t.Fatalf("%d %v", code, m)
+	}
+	if _, err := p.pool.Exec(context.Background(), `UPDATE holds SET idem_key='legacy-pay' WHERE account_id=$1`, p.acct); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.srv.Approvals.Allow(context.Background(), m["approval_id"].(string), "alice"); err != nil {
+		t.Fatal(err)
+	}
+	code, m, _ = p.pay("echo", "legacy-pay")
+	if code != 200 || p.holdCount() != 1 || p.w.SignCount() != 1 {
+		t.Fatalf("%d %v holds %d signs %d", code, m, p.holdCount(), p.w.SignCount())
+	}
+	p.noActiveHolds()
+}
+
+// The tool route (mcp.go): two agents, one key, two calls; a replay is its own agent's.
+func TestMCPKeyIsPerAgent(t *testing.T) {
+	m := newMCPEnv(t, 10*usd, map[string]money.Nanos{"echo": 2_000_000})
+	secretB, idB := m.secondAgent("")
+	m.scopeTools("fake/echo")
+	if _, err := agents.NewStore(m.pool).EditScope(context.Background(), idB, func(s *policy.Scope) error { s.Tools = []string{"fake/echo"}; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	hA := map[string]string{"Idempotency-Key": "shared"}
+	hB := map[string]string{"Idempotency-Key": "shared", "Authorization": "Bearer " + secretB}
+	rA, bA := m.call("echo", map[string]any{"text": "a"}, hA)
+	if code, _ := rpcErr(t, bA); rA.StatusCode != 200 || code != 0 {
+		t.Fatalf("A: %d %s", rA.StatusCode, bA)
+	}
+	ridA := rA.Header.Get("X-Request-Id")
+	rB, bB := m.call("echo", map[string]any{"text": "bee"}, hB)
+	if code, _ := rpcErr(t, bB); rB.StatusCode != 200 || code != 0 || !strings.Contains(string(bB), "bee") {
+		t.Fatalf("B reusing A's key: %d %s", rB.StatusCode, bB)
+	}
+	if strings.Contains(string(bB), ridA) || m.up.ToolCalls() != 2 || m.holdCount() != 2 {
+		t.Fatalf("B saw A's id, or calls %d holds %d", m.up.ToolCalls(), m.holdCount())
+	}
+	for name, h := range map[string]map[string]string{"A": hA, "B": hB} {
+		r, b := m.call("echo", map[string]any{"text": "again"}, h)
+		if code, _ := rpcErr(t, b); r.StatusCode != 200 || code != mcp.CodeDuplicate {
+			t.Fatalf("%s replay: %d %s", name, r.StatusCode, b)
+		}
+	}
+	if m.up.ToolCalls() != 2 {
+		t.Fatal("a replay reached the tool")
+	}
+	m.noActiveHolds()
+}
+
+// A claim row written before migration 0024 (no agent) still stops a retry by the agent that
+// made it, and is ignored for every other agent.
+func TestLegacyClaimStopsOnlyItsOwnAgent(t *testing.T) {
+	e := newEnv(t, 10*usd, nil)
+	secretB, _ := e.secondAgent("")
+	h := map[string]string{"Idempotency-Key": "old"}
+	r1, _ := e.do("/v1/chat/completions", chatBody("oa/m", false), h)
+	if r1.StatusCode != 200 {
+		t.Fatal(r1.StatusCode)
+	}
+	if _, err := e.pool.Exec(context.Background(), `UPDATE gateway_requests SET agent_id='' WHERE account_id=$1`, e.acct); err != nil {
+		t.Fatal(err)
+	}
+	// the hold made under the new key is gone from the retry's view only if the claim is ignored
+	r2, b2 := e.do("/v1/chat/completions", chatBody("oa/m", false), h)
+	orig, _ := jsonBody(t, b2)["error"].(map[string]any)["original_request_id"].(string)
+	if r2.StatusCode != 409 || orig != r1.Header.Get("X-Request-Id") || e.fake.CallCount() != 1 {
+		t.Fatalf("same agent retry: %d %s calls %d", r2.StatusCode, b2, e.fake.CallCount())
+	}
+	r3, b3 := e.do("/v1/chat/completions", chatBody("oa/m", false), map[string]string{"Idempotency-Key": "old", "Authorization": "Bearer " + secretB})
+	if r3.StatusCode != 200 || strings.Contains(string(b3), r1.Header.Get("X-Request-Id")) {
+		t.Fatalf("other agent: %d %s", r3.StatusCode, b3)
 	}
 	e.noActiveHolds()
 }
