@@ -39,8 +39,10 @@ type Payment struct {
 	alarmNow      bool // set by the change that raises the alarm, for its audit row
 	// ResendBlocked: the bank refused a resend that may duplicate an earlier request, so nothing
 	// more is sent for this payment; a person resolves it. LastLookupAt is when the bank was last asked.
-	ResendBlocked        bool
-	LastLookupAt         *time.Time
+	ResendBlocked bool
+	LastLookupAt  *time.Time
+	// Untagged: filed before requests carried a tag, so it cannot be looked up (see migration 0023).
+	Untagged             bool
 	Purpose              Purpose
 	CreatedAt, UpdatedAt time.Time
 	SentAt               *time.Time
@@ -81,14 +83,14 @@ func (s *Store) SetClock(f func() time.Time) { s.now.Store(&f) }
 func (s *Store) at() time.Time { return (*s.now.Load())().UTC().Truncate(time.Microsecond) }
 
 const cols = `id, account_id, agent_id, idem_key, fingerprint, recipient_id, amount_nanos, memo, task_id, state, rule,
-	hold_id, mercury_request_id, mercury_txn_id, created_at, updated_at, sent_at, bank_env, method, purpose_category, purpose_info, duplicate_override, submit_unconfirmed, unconfirmed_at, alarm, alarm_at, resend_blocked, last_lookup_at`
+	hold_id, mercury_request_id, mercury_txn_id, created_at, updated_at, sent_at, bank_env, method, purpose_category, purpose_info, duplicate_override, submit_unconfirmed, unconfirmed_at, alarm, alarm_at, resend_blocked, last_lookup_at, untagged`
 
 func scan(row pgx.Row) (Payment, error) {
 	var p Payment
 	var amt int64
 	var st, method string
 	err := row.Scan(&p.ID, &p.AccountID, &p.AgentID, &p.IdemKey, &p.Fingerprint, &p.RecipientID, &amt, &p.Memo, &p.TaskID, &st,
-		&p.Rule, &p.HoldID, &p.RequestID, &p.TxnID, &p.CreatedAt, &p.UpdatedAt, &p.SentAt, &p.Env, &method, &p.Purpose.Category, &p.Purpose.AdditionalInfo, &p.DuplicateOverride, &p.SubmitUnconfirmed, &p.UnconfirmedAt, &p.Alarm, &p.AlarmAt, &p.ResendBlocked, &p.LastLookupAt)
+		&p.Rule, &p.HoldID, &p.RequestID, &p.TxnID, &p.CreatedAt, &p.UpdatedAt, &p.SentAt, &p.Env, &method, &p.Purpose.Category, &p.Purpose.AdditionalInfo, &p.DuplicateOverride, &p.SubmitUnconfirmed, &p.UnconfirmedAt, &p.Alarm, &p.AlarmAt, &p.ResendBlocked, &p.LastLookupAt, &p.Untagged)
 	p.Amount, p.State, p.Method = money.Nanos(amt), State(st), Method(method)
 	return p, err
 }
@@ -160,10 +162,10 @@ func (s *Store) Create(ctx context.Context, p Payment, actor string, detail map[
 		return Payment{}, false, err
 	}
 	defer tx.Rollback(ctx)
-	tag, err := tx.Exec(ctx, `INSERT INTO bank_payments (`+cols+`) VALUES (`+placeholders(28)+`)
+	tag, err := tx.Exec(ctx, `INSERT INTO bank_payments (`+cols+`) VALUES (`+placeholders(29)+`)
 		ON CONFLICT (account_id, agent_id, idem_key) DO NOTHING`,
 		p.ID, p.AccountID, p.AgentID, p.IdemKey, p.Fingerprint, p.RecipientID, int64(p.Amount), p.Memo, p.TaskID, string(p.State), p.Rule,
-		p.HoldID, p.RequestID, p.TxnID, p.CreatedAt, p.UpdatedAt, p.SentAt, p.Env, string(p.Method), p.Purpose.Category, p.Purpose.AdditionalInfo, p.DuplicateOverride, p.SubmitUnconfirmed, p.UnconfirmedAt, p.Alarm, p.AlarmAt, p.ResendBlocked, p.LastLookupAt)
+		p.HoldID, p.RequestID, p.TxnID, p.CreatedAt, p.UpdatedAt, p.SentAt, p.Env, string(p.Method), p.Purpose.Category, p.Purpose.AdditionalInfo, p.DuplicateOverride, p.SubmitUnconfirmed, p.UnconfirmedAt, p.Alarm, p.AlarmAt, p.ResendBlocked, p.LastLookupAt, p.Untagged)
 	if err != nil {
 		return Payment{}, false, err
 	}
@@ -411,6 +413,13 @@ func (s *Store) Lease(ctx context.Context, id string, ttl time.Duration) (token 
 func (s *Store) Unlease(ctx context.Context, id, token string) error {
 	_, err := s.pool.Exec(ctx, `UPDATE bank_payments SET submit_lease_until=NULL, submit_lease_token='' WHERE id=$1 AND submit_lease_token=$2`, id, token)
 	return err
+}
+
+// MarkUnconfirmed records, before a request leaves, that it is not known whether it arrived. It
+// is committed on its own; only a clear answer or a found request clears it. It is a mark on the
+// row, not a state change, so it writes no event.
+func (s *Store) MarkUnconfirmed(ctx context.Context, id string) (Payment, error) {
+	return scan(s.pool.QueryRow(ctx, `UPDATE bank_payments SET submit_unconfirmed=true, unconfirmed_at=COALESCE(unconfirmed_at,$2) WHERE id=$1 RETURNING `+cols, id, s.at()))
 }
 
 // TouchLookup records that the bank was just asked about this payment's request.

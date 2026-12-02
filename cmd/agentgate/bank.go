@@ -127,6 +127,9 @@ func bankCmd(ctx context.Context, args []string, stdout io.Writer) error {
 			return err
 		}
 		purpose := ""
+		if p.Untagged {
+			purpose += "untagged  filed before requests carried a tag: it cannot be looked up, so nothing is resent; resolve it by hand\n"
+		}
 		if p.SubmitUnconfirmed {
 			purpose += "submission unconfirmed: the bank gave no clear answer; the payment stays held and Gate asks the bank before anything is sent again\n"
 		}

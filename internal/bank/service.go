@@ -157,6 +157,9 @@ const (
 	AlarmAmbiguous = "ambiguous_lookup"
 	// AlarmUnconfirmed: no clear answer about the request for longer than unconfirmedAlarmAfter.
 	AlarmUnconfirmed = "unconfirmed_timeout"
+	// AlarmUntagged: a payment filed before requests carried a tag, whose request may or may not be at
+	// the bank. It is never resent and nothing is adopted for it; a person resolves it.
+	AlarmUntagged = "untagged_payment"
 	// AlarmRejectedAfterUnclear: the bank refused a request that may already have been sent.
 	AlarmRejectedAfterUnclear = "rejected_after_unclear"
 )
@@ -322,33 +325,14 @@ func (s *Service) Move(ctx context.Context, p Payment, to State, actor string, d
 	return p, nil
 }
 
-// Submit files the payment request at the bank, once per idempotency key. A
-// bank refusal (4xx) ends the payment as failed and frees the hold. Any other
-// error leaves the payment as it is: the poller submits again with the same
-// key, which the bank collapses, so a lost answer never pays twice.
+// Submit files the payment request at the bank. The rule is the same for every method: an answer
+// that is not clear (a timeout, a 5xx, a dropped connection, a crash) is never read as "not paid".
+// See submit.
 func (s *Service) Submit(ctx context.Context, p Payment) (Payment, error) {
-	if p.Method.Irrevocable() {
-		return s.submitIrrevocable(ctx, p)
-	}
-	req, err := s.Rail.RequestSend(ctx, SendReq{Method: p.Method, Purpose: p.Purpose, DuplicateOverride: p.DuplicateOverride, RecipientID: p.RecipientID, Cents: p.Cents(), IdempotencyKey: "ag-" + p.ID, Note: p.Memo})
-	if errors.Is(err, ErrRejected) {
-		np, merr := s.Move(ctx, p, Failed, "mercury", map[string]any{"error": err.Error()}, Change{Rule: "bank_refused"})
-		if merr != nil {
-			return p, merr
-		}
-		return np, err
-	}
-	if err != nil {
-		return p, err
-	}
-	np, err := s.Store.Note(ctx, p.ID, "gate", map[string]any{"submitted": true, "mercury_request_id": req.ID, "mercury_status": req.Status}, Change{RequestID: req.ID})
-	if err != nil {
-		return p, err
-	}
-	return np, nil
+	return s.submit(ctx, p)
 }
 
-// submitIrrevocable files a request for a method whose money cannot be called back (RTP).
+// submit files a payment's request, for every method (ACH, wire and RTP alike).
 //
 // An answer that is not clear (a timeout, a 5xx, a dropped connection, a crash) is never read
 // as "not paid". So the payment is marked unconfirmed (committed) BEFORE the request leaves,
@@ -360,7 +344,7 @@ func (s *Service) Submit(ctx context.Context, p Payment) (Payment, error) {
 // first two, an alarm is raised. A bank refusal after an unclear answer is also held and
 // alarmed (the first request may be out there); only a refusal of a clean first attempt ends
 // the payment as failed. One sender at a time holds the payment's lease.
-func (s *Service) submitIrrevocable(ctx context.Context, p Payment) (Payment, error) {
+func (s *Service) submit(ctx context.Context, p Payment) (Payment, error) {
 	token, ok, err := s.Store.Lease(ctx, p.ID, s.SubmitLease())
 	if err != nil {
 		return p, err
@@ -381,6 +365,13 @@ func (s *Service) submitIrrevocable(ctx context.Context, p Payment) (Payment, er
 		Cents: p.Cents(), IdempotencyKey: "ag-" + p.ID, ExternalMemo: "ag-" + p.ID, Note: p.Memo}
 	clean := !p.SubmitUnconfirmed
 
+	if p.Untagged {
+		// Filed before requests carried a tag: it cannot be looked up, so nothing is resent and no
+		// look-alike is adopted. A person ends it with `agentgate bank resolve`.
+		np, _ := s.raiseAlarm(ctx, p, AlarmUntagged, map[string]any{
+			"action": "none taken: this payment's request carries no tag, so it cannot be found; nothing is resent. Look at it at the bank, then run: agentgate bank resolve " + p.ID})
+		return np, errHeld
+	}
 	if !clean {
 		f, ok := s.Rail.(Finder)
 		if !ok { // a rail that cannot look a request up cannot be asked: wait, never resend blind
@@ -429,8 +420,8 @@ func (s *Service) submitIrrevocable(ctx context.Context, p Payment) (Payment, er
 			}
 			return np, ErrNotEligible
 		}
-		yes := true
-		if p, err = s.Store.Note(ctx, p.ID, "gate", map[string]any{"submitting": true}, Change{Unconfirmed: &yes}); err != nil {
+		// Marked before the request leaves, on its own, so a crash cannot lose it.
+		if p, err = s.Store.MarkUnconfirmed(ctx, p.ID); err != nil {
 			return p, err
 		}
 	}
@@ -452,7 +443,7 @@ func (s *Service) submitIrrevocable(ctx context.Context, p Payment) (Payment, er
 	case errors.Is(err, ErrRejected) && clean:
 		// A clear refusal of a clean first attempt (for RTP often: the recipient's bank takes neither RTP nor FedNow).
 		no := false
-		np, merr := s.Move(ctx, p, Failed, "mercury", map[string]any{"error": err.Error()}, Change{Rule: "rtp_refused", Unconfirmed: &no})
+		np, merr := s.Move(ctx, p, Failed, "mercury", map[string]any{"error": err.Error()}, Change{Rule: p.Method.RefusedRule(), Unconfirmed: &no})
 		if merr != nil {
 			return p, merr
 		}

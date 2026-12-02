@@ -32,8 +32,7 @@ func (b *bankEnv) countEvents(id, contains string) int {
 	return n
 }
 
-// P1-1: every irrevocable request is tagged with its idempotency key in the external memo;
-// an ACH request is not.
+// P1-1: every request is tagged with its idempotency key in the external memo.
 func TestRTPRequestCarriesItsTag(t *testing.T) {
 	b := newBankEnv(t)
 	b.rtpTools()
@@ -43,8 +42,8 @@ func TestRTPRequestCarriesItsTag(t *testing.T) {
 	if got := b.fake.Reqs[0].ExternalMemo; got != "ag-"+p.ID || got != b.fake.Reqs[0].IdempotencyKey {
 		t.Fatalf("external memo %q, want the idempotency key ag-%s", got, p.ID)
 	}
-	if b.fake.Reqs[1].ExternalMemo != "" {
-		t.Fatalf("an ACH request was tagged: %q", b.fake.Reqs[1].ExternalMemo)
+	if b.fake.Reqs[1].ExternalMemo != "ag-"+b.byKey("plain").ID {
+		t.Fatalf("an ACH request carries %q: every method is tagged now", b.fake.Reqs[1].ExternalMemo)
 	}
 }
 
