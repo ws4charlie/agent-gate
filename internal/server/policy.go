@@ -60,6 +60,26 @@ func (c *call) idemKey() (string, bool) {
 	return idem, true
 }
 
+// gatewayHoldKey is the ledger key of a model, tool or payment hold: it names the agent, so two
+// agents of one account that send the same Idempotency-Key get two holds. Length-prefixed, so ids
+// that contain ":" cannot make two different (agent, key) pairs build the same string.
+func gatewayHoldKey(agentID, idem string) string {
+	return fmt.Sprintf("gw:%d:%s:%d:%s", len(agentID), agentID, len(idem), idem)
+}
+
+// holdKey is the key to reserve under. An approved replay finds the hold its approval parked,
+// under whatever key that hold was made with: a request queued before holds were keyed per
+// agent keeps its raw-key hold, and is neither orphaned nor held twice.
+func (c *call) holdKey(idem string, approvedReplay bool) string {
+	if approvedReplay && c.ext.HoldID != "" {
+		var k string
+		if err := c.s.Pool.QueryRow(c.ctx, `SELECT idem_key FROM holds WHERE id=$1 AND account_id=$2`, c.ext.HoldID, c.agent.AccountID).Scan(&k); err == nil {
+			return k
+		}
+	}
+	return gatewayHoldKey(c.agent.ID, idem)
+}
+
 func bodyHash(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
 
 // Rule ids the server adds when Cedar enforces. The Go engine never reports them.

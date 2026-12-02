@@ -243,8 +243,8 @@ func (c *call) payChallenge(t payTarget) {
 	// Claim the key (same mechanism as model calls). An approved replay already
 	// holds the claim and the hold from when it was queued.
 	if !approved {
-		tag, err := s.Pool.Exec(c.ctx, `INSERT INTO gateway_requests (account_id, idem_key, request_id) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`,
-			acct, idem, c.ev.RequestID)
+		tag, err := s.Pool.Exec(c.ctx, `INSERT INTO gateway_requests (account_id, agent_id, idem_key, request_id) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`,
+			acct, agent.ID, idem, c.ev.RequestID)
 		if err != nil {
 			s.Log.Error("claim", "err", err)
 			c.fail(http.StatusInternalServerError, audit.StatusInternal, "internal_error", "internal error", nil)
@@ -252,7 +252,7 @@ func (c *call) payChallenge(t payTarget) {
 		}
 		if tag.RowsAffected() == 0 {
 			var orig string
-			_ = s.Pool.QueryRow(c.ctx, `SELECT request_id FROM gateway_requests WHERE account_id=$1 AND idem_key=$2`, acct, idem).Scan(&orig)
+			_ = s.Pool.QueryRow(c.ctx, `SELECT request_id FROM gateway_requests WHERE account_id=$1 AND agent_id=$2 AND idem_key=$3`, acct, agent.ID, idem).Scan(&orig)
 			c.fail(http.StatusConflict, audit.StatusDuplicate, "duplicate_request", "this Idempotency-Key was already used",
 				map[string]any{"original_request_id": orig})
 			return
@@ -261,11 +261,11 @@ func (c *call) payChallenge(t payTarget) {
 
 	// 3. Reserve (kind payment). Refusals below also leave ledger rows: hold, then release.
 	// The hold id is needed before the policy decision: the Allowed is tied to it (I10).
-	hold, err := s.Ledger.Reserve(c.ctx, ledger.ReserveReq{AccountID: acct, Amount: amount, IdemKey: idem,
+	hold, err := s.Ledger.Reserve(c.ctx, ledger.ReserveReq{AccountID: acct, Amount: amount, IdemKey: c.holdKey(idem, approved),
 		Kind: ledger.KindPayment, TTL: x402.HoldTTL(t.Req), Memo: "payment " + in.Tool})
 	if err != nil {
 		if !approved {
-			_, _ = s.Pool.Exec(context.WithoutCancel(c.ctx), `DELETE FROM gateway_requests WHERE account_id=$1 AND idem_key=$2 AND request_id=$3`, acct, idem, c.ev.RequestID)
+			_, _ = s.Pool.Exec(context.WithoutCancel(c.ctx), `DELETE FROM gateway_requests WHERE account_id=$1 AND agent_id=$2 AND idem_key=$3 AND request_id=$4`, acct, agent.ID, idem, c.ev.RequestID)
 		}
 		switch {
 		case errors.Is(err, ledger.ErrInsufficientFunds):
