@@ -16,7 +16,7 @@ func TestParseMethod(t *testing.T) {
 			t.Errorf("ParseMethod(%q) = %q, %v", in, m, ok)
 		}
 	}
-	for _, in := range []string{"rtp", "check", "ACH ", "domesticWire", "card"} {
+	for _, in := range []string{"check", "ACH ", "domesticWire", "card", "realTimePayment"} {
 		if _, ok := ParseMethod(in); ok {
 			t.Errorf("ParseMethod(%q) accepted", in)
 		}
@@ -130,7 +130,7 @@ func TestMercuryWireRequestBody(t *testing.T) {
 	if _, err := m.RequestSend(ctx, SendReq{Method: MethodWire, RecipientID: "r", Cents: 100, IdempotencyKey: "k"}); !errors.Is(err, ErrRejected) {
 		t.Fatalf("wire without purpose: %v", err)
 	}
-	if _, err := m.RequestSend(ctx, SendReq{Method: "rtp", RecipientID: "r", Cents: 100, IdempotencyKey: "k"}); err == nil {
+	if _, err := m.RequestSend(ctx, SendReq{Method: "carrier-pigeon", RecipientID: "r", Cents: 100, IdempotencyKey: "k"}); err == nil {
 		t.Fatal("unknown method accepted")
 	}
 	if len(bodies) != n {

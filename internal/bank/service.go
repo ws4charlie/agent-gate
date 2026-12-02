@@ -59,6 +59,13 @@ type Service struct {
 	// transaction after the ledger work and before the state is written; an
 	// error rolls everything back, as a crash at that point would.
 	FaultAfterMoney func(to State) error
+	// FaultAfterMark and FaultAfterSend are for tests: they stand for a crash of the process
+	// right after an irrevocable request was marked unconfirmed (before it is sent), and right
+	// after it was sent (before the answer is recorded). An error returned stops Submit there.
+	FaultAfterMark func() error
+	// SendTimeout bounds one irrevocable RequestSend (default 45 s); the lease is derived from it.
+	SendTimeout    time.Duration
+	FaultAfterSend func() error
 	// Env is where this gateway's bank is: "sandbox" or "production". Every
 	// payment records it, and a simulated return is allowed only on a sandbox payment.
 	Env string
@@ -97,6 +104,11 @@ func TargetFor(m Method, cur State, req Request, txn *Txn) (to State, ok bool) {
 		return cur, true
 	}
 	late := cur == Sent || cur == Settled // money already left: a bad ending is a return
+	if txn != nil && late && m.Irrevocable() && badTxn(txn.Status) {
+		// Money that left by an irrevocable method does not come back, whatever the bank says
+		// now: no return, no refund. The poller raises an alarm instead (see alarm).
+		return cur, true
+	}
 	if txn != nil {
 		switch txn.Status {
 		case TxnPending:
@@ -128,6 +140,57 @@ func TargetFor(m Method, cur State, req Request, txn *Txn) (to State, ok bool) {
 	}
 	return cur, false
 }
+
+// badTxn: a transaction status that is not a success.
+func badTxn(st string) bool {
+	return st == TxnFailed || st == TxnBlocked || st == TxnReversed || st == TxnCancelled
+}
+
+// Alarm codes: what a person has to look at. An alarm changes no state and no money.
+const (
+	// AlarmAfterSent: an irrevocable payment the bank had sent is reported failed, reversed,
+	// blocked or cancelled. The money is not refunded.
+	AlarmAfterSent = "after_sent"
+	// AlarmUnmatched: a request that looks like the payment's but carries no tag. It is never adopted.
+	AlarmUnmatched = "unmatched_candidate"
+	// AlarmAmbiguous: more than one request carries the payment's tag.
+	AlarmAmbiguous = "ambiguous_lookup"
+	// AlarmUnconfirmed: no clear answer about the request for longer than unconfirmedAlarmAfter.
+	AlarmUnconfirmed = "unconfirmed_timeout"
+	// AlarmRejectedAfterUnclear: the bank refused a request that may already have been sent.
+	AlarmRejectedAfterUnclear = "rejected_after_unclear"
+)
+
+// alarmedLookupEvery is how often the bank is asked about a held payment that already has an alarm.
+const alarmedLookupEvery = 10 * time.Minute
+
+// unconfirmedAlarmAfter is how long a payment may stay unconfirmed before an alarm is raised.
+const unconfirmedAlarmAfter = 15 * time.Minute
+
+// defaultSendTimeout bounds one irrevocable RequestSend. The lease on the payment is derived from it,
+// so a send can never outlive the lease that protects it.
+const defaultSendTimeout = 45 * time.Second
+
+// leaseMargin is how much longer than the send the lease lasts.
+const leaseMargin = 30 * time.Second
+
+// SubmitTimeout is how long one irrevocable RequestSend may take.
+func (s *Service) SubmitTimeout() time.Duration {
+	if s.SendTimeout > 0 {
+		return s.SendTimeout
+	}
+	return defaultSendTimeout
+}
+
+// SubmitLease is how long a sender holds a payment's right to file its request: the send
+// timeout plus a margin.
+func (s *Service) SubmitLease() time.Duration { return s.SubmitTimeout() + leaseMargin }
+
+// ErrNotEligible means the account may not send by the payment's method (any more).
+var ErrNotEligible = errors.New("bank: the account cannot send by this method")
+
+// errHeld means the payment is held, unconfirmed, until a person or the bank settles what became of its request.
+var errHeld = errors.New("bank: the request is unconfirmed; the payment stays held")
 
 // effect does the money side of entering state `to`, inside the transaction
 // that writes the state. A crash or an error rolls both back; the next pass
@@ -264,6 +327,9 @@ func (s *Service) Move(ctx context.Context, p Payment, to State, actor string, d
 // error leaves the payment as it is: the poller submits again with the same
 // key, which the bank collapses, so a lost answer never pays twice.
 func (s *Service) Submit(ctx context.Context, p Payment) (Payment, error) {
+	if p.Method.Irrevocable() {
+		return s.submitIrrevocable(ctx, p)
+	}
 	req, err := s.Rail.RequestSend(ctx, SendReq{Method: p.Method, Purpose: p.Purpose, DuplicateOverride: p.DuplicateOverride, RecipientID: p.RecipientID, Cents: p.Cents(), IdempotencyKey: "ag-" + p.ID, Note: p.Memo})
 	if errors.Is(err, ErrRejected) {
 		np, merr := s.Move(ctx, p, Failed, "mercury", map[string]any{"error": err.Error()}, Change{Rule: "bank_refused"})
@@ -280,6 +346,177 @@ func (s *Service) Submit(ctx context.Context, p Payment) (Payment, error) {
 		return p, err
 	}
 	return np, nil
+}
+
+// submitIrrevocable files a request for a method whose money cannot be called back (RTP).
+//
+// An answer that is not clear (a timeout, a 5xx, a dropped connection, a crash) is never read
+// as "not paid". So the payment is marked unconfirmed (committed) BEFORE the request leaves,
+// and the mark is cleared only by a clear answer or by finding the request at the bank. While
+// it is set, nothing is sent until the bank has been asked: the request is looked up by its
+// tag (its idempotency key, in the external memo). An exact match is adopted. Nothing found:
+// the same request is sent again under the same key and the same method. A look-alike without
+// the tag, two tagged requests, or a lookup that fails: the payment stays held and, for the
+// first two, an alarm is raised. A bank refusal after an unclear answer is also held and
+// alarmed (the first request may be out there); only a refusal of a clean first attempt ends
+// the payment as failed. One sender at a time holds the payment's lease.
+func (s *Service) submitIrrevocable(ctx context.Context, p Payment) (Payment, error) {
+	token, ok, err := s.Store.Lease(ctx, p.ID, s.SubmitLease())
+	if err != nil {
+		return p, err
+	} else if !ok {
+		return p, nil // another sender (the request or the poller) is filing it
+	}
+	defer func() { _ = s.Store.Unlease(context.WithoutCancel(ctx), p.ID, token) }()
+	// What the other sender left is the truth, not the copy this call was handed.
+	cur, err := s.Store.Get(ctx, p.ID)
+	if err != nil {
+		return p, err
+	}
+	p = cur
+	if p.RequestID != "" || p.State.Final() || (p.State != AwaitingBankApproval && p.State != Received) {
+		return p, nil
+	}
+	req := SendReq{Method: p.Method, Purpose: p.Purpose, DuplicateOverride: p.DuplicateOverride, RecipientID: p.RecipientID,
+		Cents: p.Cents(), IdempotencyKey: "ag-" + p.ID, ExternalMemo: "ag-" + p.ID, Note: p.Memo}
+	clean := !p.SubmitUnconfirmed
+
+	if !clean {
+		f, ok := s.Rail.(Finder)
+		if !ok { // a rail that cannot look a request up cannot be asked: wait, never resend blind
+			np, _ := s.staleAlarm(ctx, p)
+			return np, errHeld
+		}
+		// A payment that has an alarm is asked about at most every ten minutes.
+		if p.Alarm != "" && p.LastLookupAt != nil && s.Store.at().Sub(*p.LastLookupAt) < alarmedLookupEvery {
+			return p, nil
+		}
+		_ = s.Store.TouchLookup(ctx, p.ID)
+		found, err := f.FindRequest(ctx, req, p.CreatedAt)
+		switch {
+		case errors.Is(err, ErrAmbiguousLookup):
+			np, _ := s.raiseAlarm(ctx, p, AlarmAmbiguous, map[string]any{"error": err.Error()})
+			return np, err
+		case err != nil:
+			s.log().Warn("bank: lookup of an unconfirmed request failed, payment stays held", "payment", p.ID, "err", err)
+			np, _ := s.staleAlarm(ctx, p)
+			return np, err
+		case found.Exact != nil:
+			return s.confirmed(ctx, p, *found.Exact, "lookup")
+		case len(found.Unmatched) > 0:
+			ids := make([]string, 0, len(found.Unmatched))
+			for _, u := range found.Unmatched {
+				ids = append(ids, u.ID)
+			}
+			np, _ := s.raiseAlarm(ctx, p, AlarmUnmatched, map[string]any{"candidates": ids,
+				"action": "none taken: untagged requests that look like this payment are never adopted; nothing is resent until a person decides"})
+			return np, errHeld
+		}
+		if p.ResendBlocked { // the bank refused a resend that may duplicate an earlier request: do not keep trying
+			return p, errHeld
+		}
+		// nothing at the bank: it is sent again, same key, same method
+	} else {
+		// Eligibility again, right before the first send: it can have changed while an approval waited.
+		ok, err := s.CanSend(ctx, p.Method)
+		if err != nil {
+			return p, err
+		}
+		if !ok {
+			np, merr := s.Move(ctx, p, Failed, "gate", map[string]any{"error": "the account cannot send by " + string(p.Method)}, Change{Rule: string(p.Method) + "_not_eligible"})
+			if merr != nil {
+				return p, merr
+			}
+			return np, ErrNotEligible
+		}
+		yes := true
+		if p, err = s.Store.Note(ctx, p.ID, "gate", map[string]any{"submitting": true}, Change{Unconfirmed: &yes}); err != nil {
+			return p, err
+		}
+	}
+	if s.FaultAfterMark != nil {
+		if err := s.FaultAfterMark(); err != nil {
+			return p, err
+		}
+	}
+
+	sctx, cancel := context.WithTimeout(ctx, s.SubmitTimeout())
+	res, err := s.Rail.RequestSend(sctx, req)
+	cancel()
+	if err == nil && s.FaultAfterSend != nil {
+		if ferr := s.FaultAfterSend(); ferr != nil {
+			return p, ferr
+		}
+	}
+	switch {
+	case errors.Is(err, ErrRejected) && clean:
+		// A clear refusal of a clean first attempt (for RTP often: the recipient's bank takes neither RTP nor FedNow).
+		no := false
+		np, merr := s.Move(ctx, p, Failed, "mercury", map[string]any{"error": err.Error()}, Change{Rule: "rtp_refused", Unconfirmed: &no})
+		if merr != nil {
+			return p, merr
+		}
+		return np, err
+	case errors.Is(err, ErrRejected):
+		np, _ := s.raiseAlarm(ctx, p, AlarmRejectedAfterUnclear, map[string]any{"error": err.Error(), "resend_blocked": true,
+			"action": "none taken: an earlier request may already be at the bank, so the payment is not failed and nothing more is sent"})
+		return np, errHeld // not ErrRejected: the payment is not failed
+	case err != nil:
+		np, _ := s.staleAlarm(ctx, p)
+		return np, err
+	}
+	return s.confirmed(ctx, p, res, "send")
+}
+
+// staleAlarm raises the alarm for a payment that has been unconfirmed for too long.
+func (s *Service) staleAlarm(ctx context.Context, p Payment) (Payment, error) {
+	if p.UnconfirmedAt == nil || s.Store.at().Sub(*p.UnconfirmedAt) < unconfirmedAlarmAfter {
+		return p, nil
+	}
+	return s.raiseAlarm(ctx, p, AlarmUnconfirmed, map[string]any{"unconfirmed_since": p.UnconfirmedAt.UTC().Format(time.RFC3339),
+		"action": "none taken: the payment stays held until the bank answers"})
+}
+
+// confirmed records that the bank has the request, and clears the unconfirmed mark.
+func (s *Service) confirmed(ctx context.Context, p Payment, req Request, via string) (Payment, error) {
+	no := false
+	d := map[string]any{"submitted": true, "mercury_request_id": req.ID, "mercury_status": req.Status, "via": via}
+	return s.Store.Note(ctx, p.ID, "gate", d, Change{RequestID: req.ID, Unconfirmed: &no})
+}
+
+// raiseAlarm records an alarm once per code: the log says error, the chain gets a note, the audit
+// row says bank_alarm, and the row's alarm column says what. Nothing else changes: no state, no money.
+func (s *Service) raiseAlarm(ctx context.Context, p Payment, code string, detail map[string]any) (Payment, error) {
+	block := code == AlarmRejectedAfterUnclear // the one alarm that also stops all resends, for good
+	if p.Alarm == code && (!block || p.ResendBlocked) {
+		return p, nil
+	}
+	s.log().Error("bank: ALARM, a person has to look at this payment at the bank", "payment", p.ID, "method", string(p.Method), "alarm", code)
+	d := map[string]any{"alarm": code, "mercury_request_id": p.RequestID}
+	for k, v := range detail {
+		d[k] = v
+	}
+	ch := Change{Alarm: code, BlockResend: block}
+	if t, _ := detail["txn_id"].(string); t != "" {
+		ch.TxnID = t
+	}
+	np, err := s.Store.Note(ctx, p.ID, "mercury", d, ch)
+	if err != nil {
+		return p, err
+	}
+	return np, nil
+}
+
+// CanSend reports whether the paying account may send by the method. A rail that cannot say is
+// taken NOT to allow it (a method that needs eligibility is closed unless the rail confirms it).
+func (s *Service) CanSend(ctx context.Context, m Method) (bool, error) {
+	if !m.NeedsEligibility() {
+		return true, nil
+	}
+	if e, ok := s.Rail.(Eligibility); ok {
+		return e.CanSend(ctx, m)
+	}
+	return false, nil
 }
 
 func reviewsDetail(rs []Review) []map[string]string {
@@ -355,6 +592,18 @@ func (s *Service) step(ctx context.Context, p Payment) (Payment, error) {
 	if req.Status == ReqApproved || p.State == BankApproved || p.State == Sent || p.State == Settled {
 		if txn, err = s.Rail.TxnForRequest(ctx, p.RequestID); err != nil {
 			return p, err
+		}
+	}
+	if p.Method.Irrevocable() && (p.State == Sent || p.State == Settled) {
+		// After it was sent the money is gone and cannot be called back: a bad report is an alarm,
+		// never a refund and never a silent failure.
+		switch {
+		case txn != nil && badTxn(txn.Status):
+			return s.raiseAlarm(ctx, p, AlarmAfterSent, map[string]any{"mercury_txn_status": txn.Status, "txn_id": txn.ID,
+				"action": "none taken: the money is not refunded; check it at the bank"})
+		case req.Status == ReqRejected || req.Status == ReqCancelled:
+			return s.raiseAlarm(ctx, p, "request_"+req.Status+"_after_sent", map[string]any{"mercury_request_status": req.Status,
+				"action": "none taken: the payment was already sent; check it at the bank"})
 		}
 	}
 	to, ok := TargetFor(p.Method, p.State, req, txn)
@@ -476,4 +725,58 @@ func (s *Service) Run(ctx context.Context, every time.Duration) {
 			}
 		}
 	}
+}
+
+// Resolve ends a held payment by hand: a person who has looked at the bank either adopts the
+// request that is the payment's (it must match the payment's method, recipient and amount, and
+// carry no other payment's tag) or fails the payment, which frees its hold. Either is written to the
+// chain and the audit as "human:<by>". Only a payment held with no request id can be resolved.
+func (s *Service) Resolve(ctx context.Context, id, adopt string, fail bool, by string) (Payment, error) {
+	by = strings.TrimSpace(by)
+	switch {
+	case by == "":
+		return Payment{}, errors.New("resolve: say who is deciding (--by)")
+	case (adopt != "") == fail:
+		return Payment{}, errors.New("resolve: give exactly one of --adopt <request id> or --fail")
+	}
+	p, err := s.Store.Get(ctx, id)
+	if err != nil {
+		return Payment{}, fmt.Errorf("resolve: no payment %q", id)
+	}
+	if p.RequestID != "" || p.State != AwaitingBankApproval || !(p.SubmitUnconfirmed || p.Alarm != "" || p.ResendBlocked) {
+		return p, fmt.Errorf("resolve: payment %s is not held (state %s, request %q): only a held payment with no request id can be resolved", p.ID, p.State, p.RequestID)
+	}
+	token, ok, err := s.Store.Lease(ctx, p.ID, s.SubmitLease())
+	if err != nil {
+		return p, err
+	}
+	if !ok {
+		return p, errors.New("resolve: a sender is working on this payment right now; try again in a minute")
+	}
+	defer func() { _ = s.Store.Unlease(context.WithoutCancel(ctx), p.ID, token) }()
+	d := map[string]any{"resolved_by": by}
+	no := false
+	if fail {
+		d["resolution"] = "failed"
+		return s.Move(ctx, p, Failed, "human:"+by, d, Change{Rule: "resolved_failed", Unconfirmed: &no})
+	}
+	if s.Rail == nil {
+		return p, errors.New("resolve: no bank rail configured to read the request")
+	}
+	req, err := s.Rail.GetRequest(ctx, adopt)
+	if err != nil {
+		return p, fmt.Errorf("resolve: cannot read request %s: %w", adopt, err)
+	}
+	switch {
+	case req.Method != p.Method.Norm():
+		return p, fmt.Errorf("resolve: request %s is a %q payment, this one is %q (method does not match)", adopt, req.Method, p.Method.Norm())
+	case req.RecipientID != p.RecipientID:
+		return p, fmt.Errorf("resolve: request %s is for another recipient (recipient does not match)", adopt)
+	case req.Cents != p.Cents():
+		return p, fmt.Errorf("resolve: request %s is for %d cents, this payment is %d (amount does not match)", adopt, req.Cents, p.Cents())
+	case req.Tag != "" && req.Tag != "ag-"+p.ID:
+		return p, fmt.Errorf("resolve: request %s is tagged %q, which is another payment's", adopt, req.Tag)
+	}
+	d["resolution"], d["mercury_request_id"], d["mercury_status"] = "adopted", req.ID, req.Status
+	return s.Store.Note(ctx, p.ID, "human:"+by, d, Change{RequestID: req.ID, Unconfirmed: &no})
 }

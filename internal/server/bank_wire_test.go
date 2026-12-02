@@ -46,7 +46,7 @@ func TestBankMethodAndPurposeValidation(t *testing.T) {
 		return fmt.Sprintf(`{"recipient_id":%q,"amount_usd":"5","idempotency_key":"v%d",%s}`, rcpt, time.Now().UnixNano(), extra)
 	}
 	for name, body := range map[string]string{
-		"unknown method":               pre(`"method":"rtp"`),
+		"unknown method":               pre(`"method":"check"`),
 		"another unknown":              pre(`"method":"carrier-pigeon"`),
 		"wire without purpose":         pre(`"method":"wire"`),
 		"wire with empty purpose":      pre(`"method":"wire","purpose":{}`),

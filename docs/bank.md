@@ -2,7 +2,7 @@
 
 [中文](zh/bank.md)
 
-An agent can ask Gate to pay a bank recipient by ACH or by domestic wire. Gate checks its own policy first. Then it files the payment at the bank as a **request that waits for a human to approve it there**. Gate never sends money directly. It follows the payment through every state, writes each step to the audit trail, and handles an ACH return.
+An agent can ask Gate to pay a bank recipient by ACH, by domestic wire or by real-time payment (RTP). Gate checks its own policy first. Then it files the payment at the bank as a **request that waits for a human to approve it there**. Gate never sends money directly. It follows the payment through every state, writes each step to the audit trail, and handles an ACH return.
 
 The bank is Mercury, **sandbox only** (fake money). The rail is off unless you turn it on.
 
@@ -12,7 +12,7 @@ The bank is Mercury, **sandbox only** (fake money). The rail is off unless you t
 agent asks -> Gate policy -> Gate human (above the threshold) -> request at Mercury -> Mercury human approves -> sent -> settled
 ```
 
-1. The agent calls `POST /v1/bank/payments` with `{recipient_id, amount_usd, idempotency_key, memo, method, purpose, duplicate_override}`. The amount is whole cents. `method` is `ach` (the default) or `wire`; anything else is `400`.
+1. The agent calls `POST /v1/bank/payments` with `{recipient_id, amount_usd, idempotency_key, memo, method, purpose, duplicate_override}`. The amount is whole cents. `method` is `ach` (the default), `wire` or `rtp`; anything else is `400`.
 2. Gate decides like any other payment, with tool `mercury/<method>`, network `<method>` and the recipient id as the payee. The agent's payee allowlist holds Mercury recipient ids. With the registry check on, each method's tool (`mercury/ach`, `mercury/wire`) needs its own approved registry entry. The allowlist, policy rules and budgets apply to every method the same way.
    - Refused: `403` (or `429` for a budget) with the rule, an audit row, nothing sent to Mercury.
    - Above the approval threshold: `202 approval_required`. A Gate human runs `agentgate approve allow <id> --by <name>`; the agent repeats the same request and the payment is filed.
@@ -64,6 +64,37 @@ States that cannot occur for a wire: `returned` from `settled` (the only way to 
 
 **Known trade-off:** because Gate stops watching a wire once it is `settled`, a wire that fails or is recalled after that is not detected. It needs a manual check at the bank.
 
+## Real-time payments (RTP)
+
+An RTP is a payment with `method: "rtp"`: tool `mercury/rtp`, network `rtp`, its own registry entry, and the same allowlist, budget and approval rules as the others. It takes no `purpose`. It shares the wire flow but not its assumptions: it settles at once and cannot be undone, so Gate reads its states in the strictest way.
+
+**What it needs.** The paying account must be one at Mercury's partner bank for RTP (Column N.A.): Mercury reports it as `canSendRealTimePayments` on the account. And the recipient's bank must take RTP or FedNow. Gate reads the account flag when it starts (the log says `mercury rtp eligibility`) and again when the answer is ten minutes old. If it cannot refresh the answer, the last one holds for at most an hour, and then the flag counts as unknown. When the flag is false, `rtp` stays registered but a request is refused with `403 rtp_not_eligible`: nothing is held and Mercury is not called. When the flag is unknown, the answer is `503 rtp_eligibility_unknown`. Eligibility is checked again right before an approved RTP is filed; if the account has lost it, the payment ends `failed` with the rule `rtp_not_eligible`. If Mercury refuses a request with a 4xx, for example because the recipient's bank takes neither, the payment ends `failed` with the rule `rtp_refused`.
+
+**The timeout rule.** A request to Mercury that gets no clear answer (a timeout, a 5xx, a dropped connection, a crash) is never read as "not paid" and never sent by another method, ACH included. Every RTP request carries its idempotency key (`ag-<payment id>`) in the external memo, which Mercury returns when it is looked up. The payment is marked unconfirmed before the request leaves, so a crash cannot lose the mark, and the mark is cleared only by a clear answer or by finding the request. While it is set, `agentgate bank show` says so and the money stays held. On the next poll Gate asks Mercury for the request by its tag:
+
+- **Found:** exactly one request has the tag. The payment goes on from there.
+- **Not found:** Gate sends the same request again, under the same key and by the same method, so Mercury cannot take it twice.
+- **Not sure:** a request that looks like it (same method, recipient and amount) but has no tag is never adopted. Two requests with the tag, or a lookup that fails, are never guessed at either. The payment stays held and nothing is sent. For a look-alike and for two matches an alarm is raised; a lookup that fails is tried again on the next poll.
+- **Refused after an unclear answer:** if Mercury refuses the resend with a 4xx, the first request may already be there, so the payment is not failed. It stays held and an alarm is raised. Only a refusal of a first, clean attempt ends the payment `failed`.
+- **Too long:** a payment unconfirmed for more than 15 minutes raises an alarm.
+
+One sender files a payment's request at a time (a lease on the payment, given back only by its holder), so the request that created it and the poller cannot both send. A send is cut after 45 seconds and is not retried inside the Mercury client; the lease lasts the send timeout plus 30 seconds. Two payments can never share a Mercury request. A payment that has an alarm is asked about at most every ten minutes. After the bank has refused a resend (`rejected_after_unclear`) nothing more is ever sent for that payment, whatever other alarm follows.
+
+**Ending a held payment by hand.** A person who has looked at the payment at the bank runs `agentgate bank resolve <payment_id> --adopt <mercury_request_id> --by <name>` or `--fail --by <name>`. `--adopt` reads the request and refuses it unless its method, recipient and amount match the payment and it carries no other payment's tag. `--fail` ends the payment `failed` and frees its hold. Both are written to the chain and the audit as `human:<name>`.
+
+**The first live RTP.** Before relying on the lookup, confirm that Mercury accepts and returns `externalMemo` for an RTP: this was checked on an ACH request in the sandbox, not on an RTP, because the sandbox completes none. Until it is confirmed, an unconfirmed RTP ends in an alarm for a human.
+
+**States.** The same as a wire up to `sent`: a failure before it is sent ends `failed`. After that:
+
+- `sent` and `settled` are final: there is no return window and `simulate-return` is refused.
+- If Mercury reports the payment as failed, reversed, blocked or cancelled after it was sent, or reports its request as rejected or cancelled, Gate does not refund, does not change the state and does not fail it. It raises an alarm once: the log says `ALARM`, the chain gets a note, the audit row says `bank_alarm` and the payment's alarm column says what (`agentgate bank list` and `show` show it). A person checks it at the bank.
+- A settled RTP is still watched for 24 hours, for the alarm only. A sent payment that has an alarm is not polled once that window has passed.
+- Cannot occur for an RTP: `returned`.
+
+**An alarm changes nothing but the flag.** The alarm codes are `after_sent`, `request_rejected_after_sent`, `request_cancelled_after_sent`, `unmatched_candidate`, `ambiguous_lookup`, `unconfirmed_timeout` and `rejected_after_unclear`.
+
+**The sandbox may not support RTP.** Mercury's documentation does not promise that an RTP completes in the sandbox. If it does not, the rules and the state mapping are covered by automated tests, and the live account is checked when it is open.
+
 Each state change and its money (the hold, the debit, the release or the refund, and the budget) commit in one database transaction, so a crash leaves both or neither. The regular reconciler never touches the hold of a payment that is not final; only the bank poller settles or releases it.
 
 Every state change writes one row to `bank_payment_events` (an append-only chain: payment, sequence, from, to, who, details) and one audit row, in the same transaction. The chain shows who asked, the amount and payee, the policy verdict and rule, the Gate approver, the Mercury reviewers and the final state. Read it with:
@@ -105,6 +136,7 @@ A weekly payment of the same amount is outside the window and needs no override.
 - An approved ACH stays `pending` at Mercury, so Gate holds it at `bank_approved`. It never reached `sent` or `settled`.
 - An approved domestic wire failed at Mercury with a generic error. Gate mapped it to `failed` and released the hold.
 - The 24-hour guard did not fire for a second request while the first was still pending.
+- The sandbox account reports `canSendRealTimePayments: true`, but Mercury refused an RTP to the sandbox's RTP test recipient ("the recipient's routing number does not support real-time payments"). Gate ended it `failed` with the rule `rtp_refused` and freed the hold. No RTP completed in the sandbox.
 
 So `sent` and `settled` are covered by automated tests only.
 

@@ -46,6 +46,14 @@ type Request struct {
 	ID      string
 	Status  string // one of the Req* values; anything else is unknown
 	Reviews []Review
+	// Tag is the external memo the request was filed with. Mercury echoes it back (as "memo")
+	// in a lookup and in the list, which is how Gate recognises its own request.
+	Tag string
+	// What the request is for, as the bank has it: a person who adopts a request by hand
+	// is checked against these.
+	Method      Method
+	RecipientID string
+	Cents       int64
 }
 
 // Txn is the bank's view of the money movement a request turns into.
@@ -62,6 +70,7 @@ type Method string
 const (
 	MethodACH  Method = "ach"
 	MethodWire Method = "wire" // Mercury's domesticWire
+	MethodRTP  Method = "rtp"  // Mercury's realTimePayment: instant and irrevocable
 )
 
 // methodInfo is what differs between methods.
@@ -69,13 +78,24 @@ type methodInfo struct {
 	// ReturnWindow is how long a settled payment is still watched for a bad
 	// ending. Zero: settled is the end.
 	ReturnWindow time.Duration
+	// AlarmWindow is how long a settled payment is still watched for an alarm only: nothing
+	// changes state or money, a person is told.
+	AlarmWindow time.Duration
 	// NeedsPurpose: the bank requires a purpose on the request.
 	NeedsPurpose bool
+	// Irrevocable: the money cannot be called back once it is sent. A bad status after
+	// sent is then an alarm for a human, never a refund; and an ambiguous answer to the
+	// request is looked up at the bank before anything is sent again.
+	Irrevocable bool
+	// NeedsEligibility: the paying account must be eligible to send by this method.
+	NeedsEligibility bool
 }
 
 var methods = map[Method]methodInfo{
 	MethodACH:  {ReturnWindow: 5 * 24 * time.Hour}, // an ACH return can take five days
 	MethodWire: {NeedsPurpose: true},               // a wire is final once it posts
+	// RTP settles at once and cannot be undone. Its account must be one at Mercury's RTP bank.
+	MethodRTP: {Irrevocable: true, NeedsEligibility: true, AlarmWindow: 24 * time.Hour},
 }
 
 // ParseMethod reads a method as an agent writes it. Empty is ACH, the method
@@ -105,6 +125,18 @@ func (m Method) Network() string { return string(m.Norm()) }
 
 // NeedsPurpose reports whether a request by this method must carry a purpose.
 func (m Method) NeedsPurpose() bool { return methods[m.Norm()].NeedsPurpose }
+
+// Irrevocable reports whether a sent payment of this method cannot be called back.
+func (m Method) Irrevocable() bool { return methods[m.Norm()].Irrevocable }
+
+// NeedsEligibility reports whether the account must be eligible to send by this method.
+func (m Method) NeedsEligibility() bool { return methods[m.Norm()].NeedsEligibility }
+
+// AlarmWindow is how long Gate keeps watching a settled payment of this method for an alarm.
+func (m Method) AlarmWindow() time.Duration { return methods[m.Norm()].AlarmWindow }
+
+// WatchWindow is how long a settled payment is watched at all: for a return, for an alarm, or both.
+func (m Method) WatchWindow() time.Duration { return max(m.ReturnWindow(), m.AlarmWindow()) }
 
 // ReturnWindow is how long Gate keeps watching a settled payment of this method.
 func (m Method) ReturnWindow() time.Duration { return methods[m.Norm()].ReturnWindow }
@@ -162,8 +194,11 @@ type SendReq struct {
 	// DuplicateOverride sets Mercury's duplicateCheckOverride: the bank's 24-hour
 	// same-payment guard is skipped. Only an approved payment may carry it.
 	DuplicateOverride bool
-	RecipientID       string
-	Cents             int64
+	// ExternalMemo is sent as Mercury's externalMemo. For an irrevocable method it is the
+	// idempotency key ("ag-<payment id>"): the one field Mercury returns on a lookup.
+	ExternalMemo string
+	RecipientID  string
+	Cents        int64
 	// IdempotencyKey is passed through: the bank collapses a repeat of the same
 	// key into one request, so a retry after a lost answer cannot pay twice.
 	IdempotencyKey string
@@ -182,6 +217,32 @@ type Rail interface {
 	// TxnForRequest returns the transaction an approved request created, or
 	// nil when there is none yet.
 	TxnForRequest(ctx context.Context, requestID string) (*Txn, error)
+}
+
+// Found is what a lookup of a request finds.
+type Found struct {
+	// Exact is the request that carries this payment's own tag. Only an exact match is ever adopted.
+	Exact *Request
+	// Unmatched are requests that look like this payment (same method, recipient and amount,
+	// filed since) but carry no tag. They are never adopted: they may be anyone's.
+	Unmatched []Request
+}
+
+// Finder is a Rail that can look a request up when the answer to RequestSend was
+// lost. It is used for an irrevocable method: before such a request is sent again,
+// Gate asks the bank whether the first one arrived.
+type Finder interface {
+	// FindRequest scans the account's requests filed at or after notBefore for the one
+	// tagged r.ExternalMemo. More than one tagged request is ErrAmbiguousLookup.
+	FindRequest(ctx context.Context, r SendReq, notBefore time.Time) (Found, error)
+}
+
+// ErrAmbiguousLookup means the bank shows more than one request that could be the one asked for.
+var ErrAmbiguousLookup = errors.New("bank: more than one request matches")
+
+// Eligibility is a Rail that knows whether the paying account may send by a method.
+type Eligibility interface {
+	CanSend(ctx context.Context, m Method) (bool, error)
 }
 
 // State is where a bank payment is.
