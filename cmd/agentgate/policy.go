@@ -385,10 +385,10 @@ func approveCmd(ctx context.Context, args []string, stdout io.Writer) error {
 			}
 		}
 		tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-		fmt.Fprintln(tw, "ID\tAGENT\tKIND\tWHAT\tPAYEE\tAMOUNT\tSTATUS\tBY\tEXPIRES")
+		fmt.Fprintln(tw, "ID\tAGENT\tKIND\tWHAT\tPAYEE\tAMOUNT\tSTATUS\tBY\tEXPIRES\tREASON")
 		for _, a := range list {
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t$%s\t%s\t%s\t%s\n", a.ID, names[a.AgentID], a.Kind, a.Subject, a.Payee,
-				a.Amount, a.Status, a.DecidedBy, a.ExpiresAt.Local().Format(time.RFC3339))
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t$%s\t%s\t%s\t%s\t%s\n", a.ID, names[a.AgentID], a.Kind, a.Subject, a.Payee,
+				a.Amount, a.Status, a.DecidedBy, a.ExpiresAt.Local().Format(time.RFC3339), a.Reason)
 		}
 		return tw.Flush()
 	case "allow", "deny":
@@ -406,7 +406,11 @@ func approveCmd(ctx context.Context, args []string, stdout io.Writer) error {
 			return err
 		}
 		if sub == "allow" {
-			fmt.Fprintf(stdout, "approved %s ($%s, %s %s) by %s: the agent may replay it once with the same Idempotency-Key\n", a.ID, a.Amount, a.Kind, a.Subject, who)
+			why := ""
+			if a.Reason != "" {
+				why = " [" + a.Reason + "]"
+			}
+			fmt.Fprintf(stdout, "approved %s ($%s, %s %s)%s by %s: the agent may replay it once with the same Idempotency-Key\n", a.ID, a.Amount, a.Kind, a.Subject, why, who)
 		} else {
 			fmt.Fprintf(stdout, "denied %s by %s: its hold is released\n", a.ID, who)
 		}

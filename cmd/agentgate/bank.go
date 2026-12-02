@@ -100,9 +100,9 @@ func bankCmd(ctx context.Context, args []string, stdout io.Writer) error {
 			return err
 		}
 		tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-		fmt.Fprintln(tw, "PAYMENT\tMETHOD\tSTATE\tAMOUNT\tRECIPIENT\tMERCURY REQUEST\tRULE\tCREATED")
+		fmt.Fprintln(tw, "PAYMENT\tMETHOD\tSTATE\tAMOUNT\tRECIPIENT\tMERCURY REQUEST\tRULE\tCREATED\tOVERRIDE")
 		for _, p := range ps {
-			fmt.Fprintf(tw, "%s\t%s\t%s\t$%s\t%s\t%s\t%s\t%s\n", p.ID, p.Method.Norm(), p.State, p.Amount, p.RecipientID, p.RequestID, p.Rule, p.CreatedAt.UTC().Format(time.RFC3339))
+			fmt.Fprintf(tw, "%s\t%s\t%s\t$%s\t%s\t%s\t%s\t%s\t%s\n", p.ID, p.Method.Norm(), p.State, p.Amount, p.RecipientID, p.RequestID, p.Rule, p.CreatedAt.UTC().Format(time.RFC3339), overrideMark(p))
 		}
 		return tw.Flush()
 	case "show":
@@ -115,8 +115,11 @@ func bankCmd(ctx context.Context, args []string, stdout io.Writer) error {
 			return err
 		}
 		purpose := ""
+		if p.DuplicateOverride {
+			purpose = "override  duplicate_override (Mercury's 24-hour guard is skipped; filed only after a Gate approval)\n"
+		}
 		if !p.Purpose.IsZero() {
-			purpose = fmt.Sprintf("purpose   %s %s\n", p.Purpose.Category, p.Purpose.AdditionalInfo)
+			purpose += fmt.Sprintf("purpose   %s %s\n", p.Purpose.Category, p.Purpose.AdditionalInfo)
 		}
 		fmt.Fprintf(stdout, "payment   %s\nmethod    %s\n%sstate     %s\nagent     %s\namount    $%s\nrecipient %s\nmercury   request %s txn %s\nhold      %s\n\n",
 			p.ID, p.Method.Norm(), purpose, p.State, p.AgentID, p.Amount, p.RecipientID, dash(p.RequestID), dash(p.TxnID), dash(p.HoldID))
@@ -138,4 +141,12 @@ func bankCmd(ctx context.Context, args []string, stdout io.Writer) error {
 		fmt.Fprintf(stdout, "payment %s is now %s (simulated ACH return %s; the sandbox cannot produce a real one)\n", p.ID, p.State, *code)
 		return nil
 	}
+}
+
+// overrideMark is the list column for duplicate_override.
+func overrideMark(p bank.Payment) string {
+	if p.DuplicateOverride {
+		return "yes"
+	}
+	return "-"
 }

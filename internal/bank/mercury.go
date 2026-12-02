@@ -106,6 +106,9 @@ func (m *Mercury) RequestSend(ctx context.Context, r SendReq) (Request, error) {
 		PaymentMethod:  pm,
 		RecipientID:    r.RecipientID,
 	}
+	if r.DuplicateOverride {
+		p.DuplicateCheckOverride = mercury.Bool(true)
+	}
 	if r.Method.NeedsPurpose() {
 		if err := r.Purpose.Validate(); err != nil {
 			return Request{}, fmt.Errorf("%w: %v", ErrRejected, err)

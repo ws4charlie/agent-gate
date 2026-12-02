@@ -115,6 +115,16 @@ func TestMercuryWireRequestBody(t *testing.T) {
 	if a := bodies[1]; a["paymentMethod"] != "ach" || a["purpose"] != nil {
 		t.Fatalf("ach body %v", a)
 	}
+	// duplicateCheckOverride is sent when asked for, and only then
+	if _, err := m.RequestSend(ctx, SendReq{DuplicateOverride: true, RecipientID: "rcpt", Cents: 100, IdempotencyKey: "ag-d"}); err != nil {
+		t.Fatal(err)
+	}
+	if d := bodies[2]; d["duplicateCheckOverride"] != true {
+		t.Fatalf("override body %v", d)
+	}
+	if _, ok := bodies[1]["duplicateCheckOverride"]; ok {
+		t.Fatalf("override sent without being asked for: %v", bodies[1])
+	}
 	// a wire without a valid purpose never reaches the bank; an unknown method is not sent as ACH
 	n := len(bodies)
 	if _, err := m.RequestSend(ctx, SendReq{Method: MethodWire, RecipientID: "r", Cents: 100, IdempotencyKey: "k"}); !errors.Is(err, ErrRejected) {

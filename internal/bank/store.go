@@ -24,7 +24,9 @@ type Payment struct {
 	Rule, HoldID, RequestID, TxnID, Env          string
 	// Method is how it is paid ("ach" for every payment before methods existed);
 	// Purpose is set for the methods that need one.
-	Method               Method
+	Method Method
+	// DuplicateOverride: filed with Mercury's duplicateCheckOverride (needs a Gate approval).
+	DuplicateOverride    bool
 	Purpose              Purpose
 	CreatedAt, UpdatedAt time.Time
 	SentAt               *time.Time
@@ -60,16 +62,29 @@ func (s *Store) SetClock(f func() time.Time) { s.now = f }
 func (s *Store) at() time.Time { return s.now().UTC().Truncate(time.Microsecond) }
 
 const cols = `id, account_id, agent_id, idem_key, fingerprint, recipient_id, amount_nanos, memo, task_id, state, rule,
-	hold_id, mercury_request_id, mercury_txn_id, created_at, updated_at, sent_at, bank_env, method, purpose_category, purpose_info`
+	hold_id, mercury_request_id, mercury_txn_id, created_at, updated_at, sent_at, bank_env, method, purpose_category, purpose_info, duplicate_override`
 
 func scan(row pgx.Row) (Payment, error) {
 	var p Payment
 	var amt int64
 	var st, method string
 	err := row.Scan(&p.ID, &p.AccountID, &p.AgentID, &p.IdemKey, &p.Fingerprint, &p.RecipientID, &amt, &p.Memo, &p.TaskID, &st,
-		&p.Rule, &p.HoldID, &p.RequestID, &p.TxnID, &p.CreatedAt, &p.UpdatedAt, &p.SentAt, &p.Env, &method, &p.Purpose.Category, &p.Purpose.AdditionalInfo)
+		&p.Rule, &p.HoldID, &p.RequestID, &p.TxnID, &p.CreatedAt, &p.UpdatedAt, &p.SentAt, &p.Env, &method, &p.Purpose.Category, &p.Purpose.AdditionalInfo, &p.DuplicateOverride)
 	p.Amount, p.State, p.Method = money.Nanos(amt), State(st), Method(method)
 	return p, err
+}
+
+// stamped adds duplicate_override to the detail of every event of a payment that
+// carries it, so the chain shows the override wherever it is read from.
+func stamped(p Payment, m map[string]any) map[string]any {
+	if !p.DuplicateOverride {
+		return m
+	}
+	out := map[string]any{"duplicate_override": true}
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
 }
 
 func js(m map[string]any) string {
@@ -123,10 +138,10 @@ func (s *Store) Create(ctx context.Context, p Payment, actor string, detail map[
 		return Payment{}, false, err
 	}
 	defer tx.Rollback(ctx)
-	tag, err := tx.Exec(ctx, `INSERT INTO bank_payments (`+cols+`) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
+	tag, err := tx.Exec(ctx, `INSERT INTO bank_payments (`+cols+`) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
 		ON CONFLICT (account_id, agent_id, idem_key) DO NOTHING`,
 		p.ID, p.AccountID, p.AgentID, p.IdemKey, p.Fingerprint, p.RecipientID, int64(p.Amount), p.Memo, p.TaskID, string(p.State), p.Rule,
-		p.HoldID, p.RequestID, p.TxnID, p.CreatedAt, p.UpdatedAt, p.SentAt, p.Env, string(p.Method), p.Purpose.Category, p.Purpose.AdditionalInfo)
+		p.HoldID, p.RequestID, p.TxnID, p.CreatedAt, p.UpdatedAt, p.SentAt, p.Env, string(p.Method), p.Purpose.Category, p.Purpose.AdditionalInfo, p.DuplicateOverride)
 	if err != nil {
 		return Payment{}, false, err
 	}
@@ -137,7 +152,7 @@ func (s *Store) Create(ctx context.Context, p Payment, actor string, detail map[
 		old, err := scan(tx.QueryRow(ctx, `SELECT `+cols+` FROM bank_payments WHERE account_id=$1 AND agent_id=$2 AND idem_key=$3`, p.AccountID, p.AgentID, p.IdemKey))
 		return old, false, err
 	}
-	if err := writeEvent(ctx, tx, p, "", p.State, actor, js(detail), p.CreatedAt); err != nil {
+	if err := writeEvent(ctx, tx, p, "", p.State, actor, js(stamped(p, detail)), p.CreatedAt); err != nil {
 		return Payment{}, false, err
 	}
 	return p, true, tx.Commit(ctx)
@@ -305,7 +320,7 @@ func (s *Store) apply(ctx context.Context, id string, to State, actor string, de
 		id, string(p.State), p.Rule, p.RequestID, p.TxnID, p.UpdatedAt, p.SentAt, p.HoldID); err != nil {
 		return Payment{}, false, err
 	}
-	if err := writeEvent(ctx, tx, p, from, to, actor, js(detail), now); err != nil {
+	if err := writeEvent(ctx, tx, p, from, to, actor, js(stamped(p, detail)), now); err != nil {
 		return Payment{}, false, err
 	}
 	return p, true, tx.Commit(ctx)
