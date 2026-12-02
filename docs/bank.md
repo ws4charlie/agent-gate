@@ -44,7 +44,7 @@ A wire is a payment with `method: "wire"`. It needs a `purpose`, which Mercury r
 {"method": "wire", "purpose": {"category": "vendor", "additional_info": "Acme Supplies"}}
 ```
 
-`category` is one of Mercury's: `employee`, `landlord`, `vendor`, `contractor`, `subsidiary`, `transferToMyExternalAccount`, `familyMemberOrFriend`, `forGoodsOrServices`, `angelInvestment`, `savingsOrInvestments`, `expenses`, `travel`, `other`. `additional_info` is required for `vendor` (the vendor's name), `contractor` (the contractor's name) and `other` (a description), optional for `subsidiary`, and refused for the rest. A wire without a valid `purpose` is `400`, and so is a `purpose` on an ACH. The recipient must have domestic wire details at Mercury.
+`category` is one of Mercury's payment categories (see [Mercury's API docs](https://docs.mercury.com/)). `additional_info` is required for `vendor`, `contractor` and `other`. A wire without a valid `purpose` is `400`, and so is a `purpose` on an ACH. The recipient must have domestic wire details at Mercury.
 
 To turn wire on, approve its own registry entry:
 
@@ -61,6 +61,8 @@ After the request is filed a wire goes through the same states. These differ:
 - `simulate-return` is refused for a wire. A bad ending comes from the bank.
 
 States that cannot occur for a wire: `returned` from `settled` (the only way to `returned` is from `sent`). Every other state can occur.
+
+**Known trade-off:** because Gate stops watching a wire once it is `settled`, a wire that fails or is recalled after that is not detected. It needs a manual check at the bank.
 
 Each state change and its money (the hold, the debit, the release or the refund, and the budget) commit in one database transaction, so a crash leaves both or neither. The regular reconciler never touches the hold of a payment that is not final; only the bank poller settles or releases it.
 
@@ -86,9 +88,17 @@ The token is never logged or stored. It should be a Mercury token that can reque
 
 ## The 24-hour duplicate guard
 
-Mercury blocks a payment when the same account sent the same amount to the same recipient by the same method in the last 24 hours. A new idempotency key does not get around it. On the request path (what Gate uses) the check runs when the request is created, not when it is approved. Gate passes it on: the bank refuses the request and the payment ends `failed` with rule `bank_refused`.
+Mercury blocks a payment when the same account sent the same amount to the same recipient by the same method in the last 24 hours. A new idempotency key does not get around it. On the request path (what Gate uses) the check runs when the request is created, not when it is approved. Mercury refuses it with a 4xx, which Gate records as `bank_refused` (the payment ends `failed` and the hold is freed).
 
 A deliberate repeat skips the check with Mercury's `duplicateCheckOverride`. Gate will allow that only through its own approval and with an audit record. This is coming and is not built yet. A weekly payment of the same amount is outside the window and needs nothing.
+
+## What the sandbox showed
+
+- An approved ACH stays `pending` at Mercury, so Gate holds it at `bank_approved`. It never reached `sent` or `settled`.
+- An approved domestic wire failed at Mercury with a generic error. Gate mapped it to `failed` and released the hold.
+- The 24-hour guard did not fire for a second request while the first was still pending.
+
+So `sent` and `settled` are covered by automated tests only.
 
 ## Two demos
 

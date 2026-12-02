@@ -110,7 +110,7 @@ func writeEvent(ctx context.Context, tx pgx.Tx, p Payment, from, to State, actor
 }
 
 // Create inserts a payment in its first state and writes event 1. A second
-// call with the same (account, idempotency key) inserts nothing and returns
+// call with the same (account, agent, idempotency key) inserts nothing and returns
 // the stored row with created=false.
 func (s *Store) Create(ctx context.Context, p Payment, actor string, detail map[string]any) (Payment, bool, error) {
 	p.ID, p.CreatedAt, p.UpdatedAt = "bp_"+uuid.NewString(), s.at(), s.at()
@@ -124,7 +124,7 @@ func (s *Store) Create(ctx context.Context, p Payment, actor string, detail map[
 	}
 	defer tx.Rollback(ctx)
 	tag, err := tx.Exec(ctx, `INSERT INTO bank_payments (`+cols+`) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
-		ON CONFLICT (account_id, idem_key) DO NOTHING`,
+		ON CONFLICT (account_id, agent_id, idem_key) DO NOTHING`,
 		p.ID, p.AccountID, p.AgentID, p.IdemKey, p.Fingerprint, p.RecipientID, int64(p.Amount), p.Memo, p.TaskID, string(p.State), p.Rule,
 		p.HoldID, p.RequestID, p.TxnID, p.CreatedAt, p.UpdatedAt, p.SentAt, p.Env, string(p.Method), p.Purpose.Category, p.Purpose.AdditionalInfo)
 	if err != nil {
@@ -134,7 +134,7 @@ func (s *Store) Create(ctx context.Context, p Payment, actor string, detail map[
 		// Read through the transaction we already hold. Asking the pool for a
 		// second connection here deadlocks when every connection is held by a
 		// transaction waiting on the winner's row.
-		old, err := scan(tx.QueryRow(ctx, `SELECT `+cols+` FROM bank_payments WHERE account_id=$1 AND idem_key=$2`, p.AccountID, p.IdemKey))
+		old, err := scan(tx.QueryRow(ctx, `SELECT `+cols+` FROM bank_payments WHERE account_id=$1 AND agent_id=$2 AND idem_key=$3`, p.AccountID, p.AgentID, p.IdemKey))
 		return old, false, err
 	}
 	if err := writeEvent(ctx, tx, p, "", p.State, actor, js(detail), p.CreatedAt); err != nil {
@@ -143,8 +143,10 @@ func (s *Store) Create(ctx context.Context, p Payment, actor string, detail map[
 	return p, true, tx.Commit(ctx)
 }
 
-func (s *Store) ByIdem(ctx context.Context, account, idem string) (Payment, error) {
-	return scan(s.pool.QueryRow(ctx, `SELECT `+cols+` FROM bank_payments WHERE account_id=$1 AND idem_key=$2`, account, idem))
+// ByIdem finds the payment an agent made with an idempotency key. The key is
+// the agent's own: another agent's payment with the same key is not found.
+func (s *Store) ByIdem(ctx context.Context, account, agent, idem string) (Payment, error) {
+	return scan(s.pool.QueryRow(ctx, `SELECT `+cols+` FROM bank_payments WHERE account_id=$1 AND agent_id=$2 AND idem_key=$3`, account, agent, idem))
 }
 
 func (s *Store) Get(ctx context.Context, id string) (Payment, error) {

@@ -40,7 +40,7 @@ wire 就是 `method: "wire"` 的付款。它必须带 `purpose`，这是 Mercury
 {"method": "wire", "purpose": {"category": "vendor", "additional_info": "Acme Supplies"}}
 ```
 
-`category` 取 Mercury 的值：`employee`、`landlord`、`vendor`、`contractor`、`subsidiary`、`transferToMyExternalAccount`、`familyMemberOrFriend`、`forGoodsOrServices`、`angelInvestment`、`savingsOrInvestments`、`expenses`、`travel`、`other`。`vendor`（供应商名称）、`contractor`（承包人名称）和 `other`（付款说明）必须带 `additional_info`，`subsidiary` 可选，其余类别不接受。wire 没有合法的 `purpose` 返回 `400`，ACH 带 `purpose` 同样返回 `400`。收款方在 Mercury 必须有国内电汇的收款信息。
+`category` 取 Mercury 的付款类别（见 [Mercury API 文档](https://docs.mercury.com/)）。`vendor`、`contractor` 和 `other` 必须带 `additional_info`。wire 没有合法的 `purpose` 返回 `400`，ACH 带 `purpose` 同样返回 `400`。收款方在 Mercury 必须有国内电汇的收款信息。
 
 开启 wire，要给它单独的登记项：
 
@@ -57,6 +57,8 @@ agentgate registry add tool mercury/wire --owner <团队> --purpose "Domestic wi
 - `simulate-return` 对 wire 会被拒绝。糟糕的结局只能来自银行。
 
 wire 不可能出现的状态：从 `settled` 到 `returned`（到达 `returned` 的唯一路径是从 `sent`）。其余状态都可能出现。
+
+**已知的取舍：** Gate 在 wire 变为 `settled` 后就不再观察它，所以此后才失败或被召回的 wire 不会被发现，需要到银行手动核对。
 
 每次状态变化及其涉及的资金（冻结、扣款、释放或退款，以及预算）在同一个数据库事务里提交，所以崩溃后要么都有要么都没有。常规对账器不会动未结束付款的冻结，只有银行轮询器会结算或释放它。
 
@@ -82,9 +84,17 @@ token 不会被记录或保存。它应当是只能“请求付款”、不能�
 
 ## 24 小时同额拦截
 
-同一账户、同一收款方、同一金额、同一方式，24 小时内 Mercury 会拦截，换幂等键也拦。在申请路径（Gate 用的就是这条）上，检查发生在创建申请的时候，审批通过时不再复查。Gate 如实传递：银行拒绝这个请求，付款以规则 `bank_refused` 结束为 `failed`。
+同一账户、同一收款方、同一金额、同一方式，24 小时内 Mercury 会拦截，换幂等键也拦。在申请路径（Gate 用的就是这条）上，检查发生在创建申请的时候，审批通过时不再复查。Mercury 会以 4xx 拒绝，Gate 记为 `bank_refused`（付款结束为 `failed`，冻结释放）。
 
 确有意的重复付款可以用 Mercury 的 `duplicateCheckOverride` 跳过检查。Gate 只会在经过自己的审批、并留下审计记录时才允许。这一步即将到来，目前尚未实现。每周给同一收款方付同样金额不在 24 小时窗口内，不需要任何处理。
+
+## 沙盒里看到的
+
+- 已批准的 ACH 在 Mercury 一直是 `pending`，所以 Gate 把它停在 `bank_approved`，没有到 `sent` 或 `settled`。
+- 已批准的国内 wire 在 Mercury 以一个笼统的错误失败。Gate 把它记为 `failed` 并释放冻结。
+- 第一笔还在待批时，第二笔相同请求没有触发 24 小时拦截。
+
+所以 `sent` 和 `settled` 目前只有自动化测试覆盖。
 
 ## 两个演示
 

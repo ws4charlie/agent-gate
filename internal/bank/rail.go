@@ -146,8 +146,6 @@ func (p Purpose) Validate() error {
 		return fmt.Errorf("purpose.additional_info is required for category %q", p.Category)
 	case rule == "no" && info != "":
 		return fmt.Errorf("purpose.additional_info is not accepted for category %q", p.Category)
-	case len(info) > 200:
-		return errors.New("purpose.additional_info is at most 200 characters")
 	}
 	return nil
 }

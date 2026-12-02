@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 )
 
@@ -36,8 +35,7 @@ func TestParseMethod(t *testing.T) {
 func TestPurposeValidate(t *testing.T) {
 	ok := []Purpose{{Category: "vendor", AdditionalInfo: "Acme"}, {Category: "contractor", AdditionalInfo: "Jo"}, {Category: "other", AdditionalInfo: "why"},
 		{Category: "subsidiary"}, {Category: "subsidiary", AdditionalInfo: "Sub Inc"}, {Category: "employee"}, {Category: "travel"}}
-	bad := []Purpose{{}, {Category: "bribe"}, {Category: "vendor"}, {Category: "other", AdditionalInfo: " "}, {Category: "employee", AdditionalInfo: "x"},
-		{Category: "vendor", AdditionalInfo: strings.Repeat("x", 201)}}
+	bad := []Purpose{{}, {Category: "bribe"}, {Category: "vendor"}, {Category: "other", AdditionalInfo: " "}, {Category: "employee", AdditionalInfo: "x"}}
 	for _, p := range ok {
 		if err := p.Validate(); err != nil {
 			t.Errorf("%+v: %v", p, err)

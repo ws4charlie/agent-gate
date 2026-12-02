@@ -68,9 +68,19 @@ echo "== Demo B: a \$150 ACH, over this agent's \$100 daily limit"
 pay 150 "demo-b-$$-$(date +%s)"
 echo
 if [ -n "$WIRE_RCPT" ]; then
-  # Mercury blocks the same amount to the same recipient by the same method within 24 hours,
-  # so each run uses its own cents.
-  WAMT="60.$(printf '%02d' $((10 + RANDOM % 89)))"
+  # Mercury blocks the same amount to the same recipient by the same method within 24 hours.
+  # Amounts used in the last 24 h are kept in a state file, and each run picks one not on it
+  # (above the $50 threshold, and with Demo A's $1 inside the $100 daily limit).
+  USED="${XDG_STATE_HOME:-$HOME/.local/state}/agentgate/bank-demo-wire-amounts"
+  mkdir -p "$(dirname "$USED")"; touch "$USED"
+  NOW=$(date +%s)
+  awk -v now="$NOW" 'now - $1 < 86400' "$USED" >"$USED.tmp" && mv "$USED.tmp" "$USED"
+  while :; do
+    CENTS=$((5100 + (RANDOM * 32768 + RANDOM) % 4800))
+    WAMT="$((CENTS / 100)).$(printf '%02d' $((CENTS % 100)))"
+    grep -q " $WAMT\$" "$USED" || break
+  done
+  echo "$NOW $WAMT" >>"$USED"
   WKEY="demo-w-$$-$(date +%s)"
   echo
   echo "== Demo W: a \$$WAMT domestic wire, above the \$50 approval threshold"

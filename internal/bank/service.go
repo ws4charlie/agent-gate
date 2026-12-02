@@ -217,7 +217,7 @@ func (s *Service) closeCharge(ctx context.Context, tx pgx.Tx, p Payment) error {
 func (s *Service) Hold(ctx context.Context, p Payment) (ledger.Hold, Payment, error) {
 	var h ledger.Hold
 	np, err := s.Store.NoteWith(ctx, p.ID, "gate", map[string]any{"held": true}, Change{}, func(ctx context.Context, tx pgx.Tx, row *Payment) (err error) {
-		h, err = s.Ledger.ReserveTx(ctx, tx, ledger.ReserveReq{AccountID: p.AccountID, Amount: p.Amount, IdemKey: "bank:" + p.IdemKey,
+		h, err = s.Ledger.ReserveTx(ctx, tx, ledger.ReserveReq{AccountID: p.AccountID, Amount: p.Amount, IdemKey: "bank:" + p.AgentID + ":" + p.IdemKey,
 			Kind: ledger.KindPayment, TTL: s.holdTTL(), Memo: "bank payment " + p.RecipientID})
 		if err == nil && h.Status == "active" {
 			row.HoldID = h.ID

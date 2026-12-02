@@ -319,3 +319,24 @@ func TestBankSimulatedReturnRefusedForWire(t *testing.T) {
 		t.Fatalf("the refused return moved the payment: %s %+v", b.payment(id).State, b.balance())
 	}
 }
+
+// A 4xx from Mercury on filing (what a duplicate refusal is) ends a wire as
+// failed with the rule bank_refused, frees the hold, and is not retried.
+func TestBankWireRefusedByBankOnFiling(t *testing.T) {
+	b := newBankEnv(t)
+	b.bothTools()
+	b.fake.SendErr = fmt.Errorf("%w: http 400", bank.ErrRejected)
+	code, m := b.payWire(rcpt, "10", "w1", wirePurpose)
+	if code != http.StatusBadGateway || errCode(m) != "bank_refused" {
+		t.Fatalf("%d %v", code, m)
+	}
+	ps, _ := b.svc.Store.List(context.Background(), 10)
+	if len(ps) != 1 || ps[0].State != bank.Failed || ps[0].Rule != "bank_refused" || ps[0].Method != bank.MethodWire {
+		t.Fatalf("%+v", ps)
+	}
+	b.poll()
+	if b.fake.Calls != 1 || b.balance().Held != 0 {
+		t.Fatalf("calls %d held %v", b.fake.Calls, b.balance().Held)
+	}
+	b.noActiveHolds()
+}

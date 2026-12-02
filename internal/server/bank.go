@@ -69,7 +69,7 @@ func (s *Server) handleBankPayment(w http.ResponseWriter, r *http.Request) {
 	reqID := uuid.NewString()
 	ctx, span := s.Tracer.Start(r.Context(), "gateway.bank_payment", trace.WithAttributes(attribute.String("request.id", reqID)))
 	c := &call{s: s, w: w, r: r, f: provider.FormatOpenAI, ctx: ctx, span: span, start: time.Now(),
-		ev: audit.Event{RequestID: reqID, Kind: "payment", Provider: "mercury", Model: BankTool, At: time.Now()}}
+		ev: audit.Event{RequestID: reqID, Kind: "payment", Provider: "mercury", Model: "mercury/bank", At: time.Now()}}
 	w.Header().Set("X-Request-Id", reqID)
 	c.bankPay()
 }
@@ -178,7 +178,7 @@ func (c *call) bankPay() {
 	row, created := bank.Payment{}, false
 	base := bank.Payment{AccountID: acct, AgentID: agent.ID, IdemKey: idem, Fingerprint: fp, RecipientID: in.RecipientID,
 		Amount: amount, Memo: in.Memo, TaskID: task, State: bank.Received, Env: b.Env, Method: method, Purpose: purpose}
-	if p, err := b.Store.ByIdem(c.ctx, acct, idem); err == nil {
+	if p, err := b.Store.ByIdem(c.ctx, acct, agent.ID, idem); err == nil {
 		row = p
 	} else if errors.Is(err, pgx.ErrNoRows) {
 		row, created, err = b.Store.Create(c.ctx, base, actor, map[string]any{"request_id": c.ev.RequestID,
