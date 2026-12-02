@@ -68,7 +68,7 @@ func newBankService(f mercuryFlags, pool *pgxpool.Pool, led *ledger.Postgres, ag
 
 // bankCmd: bank list | show <payment_id> | simulate-return <payment_id> [--code R01].
 func bankCmd(ctx context.Context, args []string, stdout io.Writer) error {
-	const subs = "list | show <payment_id> | simulate-return <payment_id> [--code R01]"
+	const subs = "list | show <payment_id> | simulate-return <payment_id> [--code R01] | resolve <payment_id> (--adopt <mercury_request_id> | --fail) --by <name>"
 	if len(args) == 0 {
 		return errors.New("bank: need " + subs)
 	}
@@ -77,7 +77,7 @@ func bankCmd(ctx context.Context, args []string, stdout io.Writer) error {
 	for len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
 		pos, rest = append(pos, rest[0]), rest[1:]
 	}
-	want := map[string]int{"list": 0, "show": 1, "simulate-return": 1}
+	want := map[string]int{"list": 0, "show": 1, "simulate-return": 1, "resolve": 1}
 	n, ok := want[sub]
 	if !ok {
 		return fmt.Errorf("bank: unknown subcommand %q (want %s)", sub, subs)
@@ -89,6 +89,10 @@ func bankCmd(ctx context.Context, args []string, stdout io.Writer) error {
 	code := c.fs.String("code", "R01", "ACH return code to record (simulate-return; ACH payments only: a wire has no return window)")
 	base := c.fs.String("mercury-base-url", envOr("AG_MERCURY_BASE_URL", bank.SandboxBaseURL), "Mercury API base URL; simulate-return is refused unless it is the sandbox")
 	limit := c.fs.Int("limit", 50, "how many payments to list (list)")
+	adopt := c.fs.String("adopt", "", "resolve: the Mercury request id that is this held payment's (its method, recipient and amount must match)")
+	failIt := c.fs.Bool("fail", false, "resolve: end this held payment as failed and free its hold")
+	by := c.fs.String("by", "", "resolve: who is deciding (default $AG_APPROVER, else the OS user)")
+	acct := c.fs.String("mercury-account", os.Getenv("AG_MERCURY_ACCOUNT"), "resolve --adopt: the Mercury account the request is on (default $AG_MERCURY_ACCOUNT)")
 	if err := c.fs.Parse(rest); err != nil {
 		return err
 	}
@@ -148,6 +152,25 @@ func bankCmd(ctx context.Context, args []string, stdout io.Writer) error {
 			}
 			fmt.Fprintf(stdout, "%2d  %s  %s -> %s  by %s  %s\n", e.Seq, e.At.UTC().Format("15:04:05"), from, e.To, e.Actor, e.Detail)
 		}
+		return nil
+	case "resolve":
+		who := approver(*by)
+		if who == "" {
+			return errors.New("bank resolve: cannot tell who you are; pass --by")
+		}
+		svc := &bank.Service{Store: st, Ledger: ledger.New(pool), Charges: agents.NewStore(pool)}
+		if *adopt != "" { // reading the request needs the bank
+			rail, err := bank.NewMercury(bank.MercuryConfig{BaseURL: *base, AccountID: *acct, Token: os.Getenv("AG_MERCURY_TOKEN")})
+			if err != nil {
+				return fmt.Errorf("bank resolve --adopt: %w (set AG_MERCURY_TOKEN and --mercury-account)", err)
+			}
+			svc.Rail = rail
+		}
+		p, err := svc.Resolve(ctx, pos[0], *adopt, *failIt, who)
+		if err != nil {
+			return fmt.Errorf("bank %w", err)
+		}
+		fmt.Fprintf(stdout, "payment %s is now %s (resolved by %s)\n", p.ID, p.State, who)
 		return nil
 	default: // simulate-return
 		led := ledger.New(pool)

@@ -2,6 +2,7 @@ package bank
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -206,5 +207,77 @@ func TestServiceCanSendFailsClosedWithoutAnEligibilityCheck(t *testing.T) {
 	}
 	if ok, _ := s.CanSend(context.Background(), MethodACH); !ok {
 		t.Fatal("ACH needs no check")
+	}
+}
+
+// The lookup stops paging once it can prove the list is newest-first and it has passed the
+// payment's creation time; a list whose order it cannot prove is read to the end.
+func TestMercuryFindRequestStopsPagingOnlyWhenTheOrderIsProven(t *testing.T) {
+	entry := func(id string, created time.Time, memo string) string {
+		return fmt.Sprintf(`{"requestId":%q,"accountId":"acct-1","amount":5.00,"createdAt":%q,"paymentMethod":"realTimePayment","recipientId":"rcpt","status":"pendingApproval","reviews":[],"memo":%q}`,
+			id, created.UTC().Format(time.RFC3339), memo)
+	}
+	base := time.Now().Add(-time.Hour).Truncate(time.Second)
+	notBefore := base.Add(-30 * time.Minute) // the payment was made 30 minutes before the base time
+	build := func(desc bool) (string, *[]string) {
+		var asked []string
+		pages := map[string][]string{}
+		const per = 200
+		mk := func(i int) string { // entry i, 0 = first in the list
+			var ts time.Time
+			if desc {
+				ts = base.Add(-time.Duration(i) * 10 * time.Second) // newest first
+			} else {
+				ts = base.Add(-time.Duration(3*per-i) * 10 * time.Second) // oldest first
+			}
+			memo := ""
+			if i == 1 {
+				memo = "ag-mine"
+			}
+			return entry(fmt.Sprintf("e%d", i), ts, memo)
+		}
+		var all []string
+		for i := 0; i < 3*per; i++ {
+			all = append(all, mk(i))
+		}
+		pages[""] = all[:per]
+		pages["e199"] = all[per : 2*per]
+		pages["e399"] = all[2*per:]
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !strings.HasSuffix(r.URL.Path, "/request-send-money") {
+				w.WriteHeader(404)
+				return
+			}
+			after := r.URL.Query().Get("start_after")
+			asked = append(asked, after)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"requests":[` + strings.Join(pages[after], ",") + `]}`))
+		}))
+		t.Cleanup(srv.Close)
+		return srv.URL, &asked
+	}
+	find := func(url string) Found {
+		m, _ := NewMercury(MercuryConfig{BaseURL: url, AccountID: "acct-1", Token: "dummy-test-token"})
+		got, err := m.FindRequest(context.Background(), SendReq{Method: MethodRTP, RecipientID: "rcpt", Cents: 500, ExternalMemo: "ag-mine"}, notBefore)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	// newest first: page 1 has entries newer than notBefore; page 2 crosses it; page 3 is never asked for
+	url, asked := build(true)
+	if got := find(url); got.Exact == nil || got.Exact.ID != "e1" {
+		t.Fatalf("%+v", got)
+	}
+	if len(*asked) != 2 {
+		t.Fatalf("asked for pages %q, want the first two only", *asked)
+	}
+	// oldest first: nothing can be skipped, and the exact request is still found
+	url, asked = build(false)
+	if got := find(url); got.Exact != nil {
+		t.Fatalf("an entry from before the payment was adopted: %+v", got.Exact)
+	}
+	if len(*asked) < 4 { // three pages and the empty one
+		t.Fatalf("an unproven order was cut short: asked %q", *asked)
 	}
 }

@@ -63,6 +63,8 @@ type Service struct {
 	// right after an irrevocable request was marked unconfirmed (before it is sent), and right
 	// after it was sent (before the answer is recorded). An error returned stops Submit there.
 	FaultAfterMark func() error
+	// SendTimeout bounds one irrevocable RequestSend (default 45 s); the lease is derived from it.
+	SendTimeout    time.Duration
 	FaultAfterSend func() error
 	// Env is where this gateway's bank is: "sandbox" or "production". Every
 	// payment records it, and a simulated return is allowed only on a sandbox payment.
@@ -159,12 +161,30 @@ const (
 	AlarmRejectedAfterUnclear = "rejected_after_unclear"
 )
 
+// alarmedLookupEvery is how often the bank is asked about a held payment that already has an alarm.
+const alarmedLookupEvery = 10 * time.Minute
+
 // unconfirmedAlarmAfter is how long a payment may stay unconfirmed before an alarm is raised.
 const unconfirmedAlarmAfter = 15 * time.Minute
 
-// submitLease is how long one sender holds a payment's right to file its request. It is longer
-// than the bank client's own timeout.
-const submitLease = 60 * time.Second
+// defaultSendTimeout bounds one irrevocable RequestSend. The lease on the payment is derived from it,
+// so a send can never outlive the lease that protects it.
+const defaultSendTimeout = 45 * time.Second
+
+// leaseMargin is how much longer than the send the lease lasts.
+const leaseMargin = 30 * time.Second
+
+// SubmitTimeout is how long one irrevocable RequestSend may take.
+func (s *Service) SubmitTimeout() time.Duration {
+	if s.SendTimeout > 0 {
+		return s.SendTimeout
+	}
+	return defaultSendTimeout
+}
+
+// SubmitLease is how long a sender holds a payment's right to file its request: the send
+// timeout plus a margin.
+func (s *Service) SubmitLease() time.Duration { return s.SubmitTimeout() + leaseMargin }
 
 // ErrNotEligible means the account may not send by the payment's method (any more).
 var ErrNotEligible = errors.New("bank: the account cannot send by this method")
@@ -341,12 +361,13 @@ func (s *Service) Submit(ctx context.Context, p Payment) (Payment, error) {
 // alarmed (the first request may be out there); only a refusal of a clean first attempt ends
 // the payment as failed. One sender at a time holds the payment's lease.
 func (s *Service) submitIrrevocable(ctx context.Context, p Payment) (Payment, error) {
-	if ok, err := s.Store.Lease(ctx, p.ID, submitLease); err != nil {
+	token, ok, err := s.Store.Lease(ctx, p.ID, s.SubmitLease())
+	if err != nil {
 		return p, err
 	} else if !ok {
 		return p, nil // another sender (the request or the poller) is filing it
 	}
-	defer func() { _ = s.Store.Unlease(context.WithoutCancel(ctx), p.ID) }()
+	defer func() { _ = s.Store.Unlease(context.WithoutCancel(ctx), p.ID, token) }()
 	// What the other sender left is the truth, not the copy this call was handed.
 	cur, err := s.Store.Get(ctx, p.ID)
 	if err != nil {
@@ -363,8 +384,14 @@ func (s *Service) submitIrrevocable(ctx context.Context, p Payment) (Payment, er
 	if !clean {
 		f, ok := s.Rail.(Finder)
 		if !ok { // a rail that cannot look a request up cannot be asked: wait, never resend blind
-			return p, errHeld
+			np, _ := s.staleAlarm(ctx, p)
+			return np, errHeld
 		}
+		// A payment that has an alarm is asked about at most every ten minutes.
+		if p.Alarm != "" && p.LastLookupAt != nil && s.Store.at().Sub(*p.LastLookupAt) < alarmedLookupEvery {
+			return p, nil
+		}
+		_ = s.Store.TouchLookup(ctx, p.ID)
 		found, err := f.FindRequest(ctx, req, p.CreatedAt)
 		switch {
 		case errors.Is(err, ErrAmbiguousLookup):
@@ -385,7 +412,7 @@ func (s *Service) submitIrrevocable(ctx context.Context, p Payment) (Payment, er
 				"action": "none taken: untagged requests that look like this payment are never adopted; nothing is resent until a person decides"})
 			return np, errHeld
 		}
-		if p.Alarm == AlarmRejectedAfterUnclear { // the bank refused the resend: do not keep trying
+		if p.ResendBlocked { // the bank refused a resend that may duplicate an earlier request: do not keep trying
 			return p, errHeld
 		}
 		// nothing at the bank: it is sent again, same key, same method
@@ -413,7 +440,9 @@ func (s *Service) submitIrrevocable(ctx context.Context, p Payment) (Payment, er
 		}
 	}
 
-	res, err := s.Rail.RequestSend(ctx, req)
+	sctx, cancel := context.WithTimeout(ctx, s.SubmitTimeout())
+	res, err := s.Rail.RequestSend(sctx, req)
+	cancel()
 	if err == nil && s.FaultAfterSend != nil {
 		if ferr := s.FaultAfterSend(); ferr != nil {
 			return p, ferr
@@ -429,8 +458,8 @@ func (s *Service) submitIrrevocable(ctx context.Context, p Payment) (Payment, er
 		}
 		return np, err
 	case errors.Is(err, ErrRejected):
-		np, _ := s.raiseAlarm(ctx, p, AlarmRejectedAfterUnclear, map[string]any{"error": err.Error(),
-			"action": "none taken: an earlier request may already be at the bank, so the payment is not failed"})
+		np, _ := s.raiseAlarm(ctx, p, AlarmRejectedAfterUnclear, map[string]any{"error": err.Error(), "resend_blocked": true,
+			"action": "none taken: an earlier request may already be at the bank, so the payment is not failed and nothing more is sent"})
 		return np, errHeld // not ErrRejected: the payment is not failed
 	case err != nil:
 		np, _ := s.staleAlarm(ctx, p)
@@ -458,7 +487,8 @@ func (s *Service) confirmed(ctx context.Context, p Payment, req Request, via str
 // raiseAlarm records an alarm once per code: the log says error, the chain gets a note, the audit
 // row says bank_alarm, and the row's alarm column says what. Nothing else changes: no state, no money.
 func (s *Service) raiseAlarm(ctx context.Context, p Payment, code string, detail map[string]any) (Payment, error) {
-	if p.Alarm == code {
+	block := code == AlarmRejectedAfterUnclear // the one alarm that also stops all resends, for good
+	if p.Alarm == code && (!block || p.ResendBlocked) {
 		return p, nil
 	}
 	s.log().Error("bank: ALARM, a person has to look at this payment at the bank", "payment", p.ID, "method", string(p.Method), "alarm", code)
@@ -466,7 +496,7 @@ func (s *Service) raiseAlarm(ctx context.Context, p Payment, code string, detail
 	for k, v := range detail {
 		d[k] = v
 	}
-	ch := Change{Alarm: code}
+	ch := Change{Alarm: code, BlockResend: block}
 	if t, _ := detail["txn_id"].(string); t != "" {
 		ch.TxnID = t
 	}
@@ -695,4 +725,58 @@ func (s *Service) Run(ctx context.Context, every time.Duration) {
 			}
 		}
 	}
+}
+
+// Resolve ends a held payment by hand: a person who has looked at the bank either adopts the
+// request that is the payment's (it must match the payment's method, recipient and amount, and
+// carry no other payment's tag) or fails the payment, which frees its hold. Either is written to the
+// chain and the audit as "human:<by>". Only a payment held with no request id can be resolved.
+func (s *Service) Resolve(ctx context.Context, id, adopt string, fail bool, by string) (Payment, error) {
+	by = strings.TrimSpace(by)
+	switch {
+	case by == "":
+		return Payment{}, errors.New("resolve: say who is deciding (--by)")
+	case (adopt != "") == fail:
+		return Payment{}, errors.New("resolve: give exactly one of --adopt <request id> or --fail")
+	}
+	p, err := s.Store.Get(ctx, id)
+	if err != nil {
+		return Payment{}, fmt.Errorf("resolve: no payment %q", id)
+	}
+	if p.RequestID != "" || p.State != AwaitingBankApproval || !(p.SubmitUnconfirmed || p.Alarm != "" || p.ResendBlocked) {
+		return p, fmt.Errorf("resolve: payment %s is not held (state %s, request %q): only a held payment with no request id can be resolved", p.ID, p.State, p.RequestID)
+	}
+	token, ok, err := s.Store.Lease(ctx, p.ID, s.SubmitLease())
+	if err != nil {
+		return p, err
+	}
+	if !ok {
+		return p, errors.New("resolve: a sender is working on this payment right now; try again in a minute")
+	}
+	defer func() { _ = s.Store.Unlease(context.WithoutCancel(ctx), p.ID, token) }()
+	d := map[string]any{"resolved_by": by}
+	no := false
+	if fail {
+		d["resolution"] = "failed"
+		return s.Move(ctx, p, Failed, "human:"+by, d, Change{Rule: "resolved_failed", Unconfirmed: &no})
+	}
+	if s.Rail == nil {
+		return p, errors.New("resolve: no bank rail configured to read the request")
+	}
+	req, err := s.Rail.GetRequest(ctx, adopt)
+	if err != nil {
+		return p, fmt.Errorf("resolve: cannot read request %s: %w", adopt, err)
+	}
+	switch {
+	case req.Method != p.Method.Norm():
+		return p, fmt.Errorf("resolve: request %s is a %q payment, this one is %q (method does not match)", adopt, req.Method, p.Method.Norm())
+	case req.RecipientID != p.RecipientID:
+		return p, fmt.Errorf("resolve: request %s is for another recipient (recipient does not match)", adopt)
+	case req.Cents != p.Cents():
+		return p, fmt.Errorf("resolve: request %s is for %d cents, this payment is %d (amount does not match)", adopt, req.Cents, p.Cents())
+	case req.Tag != "" && req.Tag != "ag-"+p.ID:
+		return p, fmt.Errorf("resolve: request %s is tagged %q, which is another payment's", adopt, req.Tag)
+	}
+	d["resolution"], d["mercury_request_id"], d["mercury_status"] = "adopted", req.ID, req.Status
+	return s.Store.Note(ctx, p.ID, "human:"+by, d, Change{RequestID: req.ID, Unconfirmed: &no})
 }

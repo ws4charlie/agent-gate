@@ -49,6 +49,11 @@ type Request struct {
 	// Tag is the external memo the request was filed with. Mercury echoes it back (as "memo")
 	// in a lookup and in the list, which is how Gate recognises its own request.
 	Tag string
+	// What the request is for, as the bank has it: a person who adopts a request by hand
+	// is checked against these.
+	Method      Method
+	RecipientID string
+	Cents       int64
 }
 
 // Txn is the bank's view of the money movement a request turns into.

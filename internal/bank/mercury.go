@@ -52,6 +52,10 @@ const rtpTTL = 10 * time.Minute
 // rtpStaleLimit is the longest a stale eligibility answer is used when it cannot be refreshed.
 const rtpStaleLimit = time.Hour
 
+// findPageSize is the page size of the lookup, and the number of requests that must be read
+// (so that a page boundary has been crossed) before the order of the list counts as proven.
+const findPageSize = 200
+
 // NewMercury builds the rail. The token is held by the SDK client only.
 func NewMercury(cfg MercuryConfig) (*Mercury, error) {
 	if cfg.Token == "" {
@@ -81,7 +85,8 @@ func NewMercury(cfg MercuryConfig) (*Mercury, error) {
 }
 
 func fromSDK(a *mercury.SendMoneyApproval) Request {
-	r := Request{ID: a.RequestID, Status: string(a.Status), Tag: a.Memo}
+	r := Request{ID: a.RequestID, Status: string(a.Status), Tag: a.Memo, RecipientID: a.RecipientID, Cents: int64(math.Round(a.Amount * 100)),
+		Method: fromSDKMethod(a.PaymentMethod)}
 	for _, v := range a.Reviews {
 		r.Reviews = append(r.Reviews, Review{Reviewer: v.ReviewerUserID, Status: string(v.Status), At: v.ReviewedAt})
 	}
@@ -141,7 +146,13 @@ func (m *Mercury) RequestSend(ctx context.Context, r SendReq) (Request, error) {
 	if r.Note != "" {
 		p.Note = mercury.String(r.Note)
 	}
-	res, err := m.c.Payments.Request(ctx, m.account, p)
+	var opts []option.RequestOption
+	if r.Method.Irrevocable() {
+		// The SDK retries a failed call twice by default (three attempts of up to the client timeout
+		// each). An irrevocable send is retried by the poller, after a lookup, and by nobody else.
+		opts = append(opts, option.WithMaxRetries(0))
+	}
+	res, err := m.c.Payments.Request(ctx, m.account, p, opts...)
 	if err != nil {
 		return Request{}, classify(err)
 	}
@@ -216,17 +227,29 @@ func (m *Mercury) FindRequest(ctx context.Context, r SendReq, notBefore time.Tim
 	if r.ExternalMemo == "" {
 		return Found{}, errors.New("bank: a lookup needs the request's tag")
 	}
-	pager := m.c.Payments.ListAutoPaging(ctx, mercury.PaymentListParams{AccountID: mercury.String(m.account), Limit: mercury.Int(200)})
+	pager := m.c.Payments.ListAutoPaging(ctx, mercury.PaymentListParams{AccountID: mercury.String(m.account), Limit: mercury.Int(findPageSize)})
 	var out Found
 	var exact []Request
+	var prev time.Time
+	newestFirst, n := true, 0
 	for pager.Next() {
 		a := pager.Current()
 		created, perr := time.Parse(time.RFC3339, a.CreatedAt)
 		if perr != nil {
 			return Found{}, fmt.Errorf("bank: request %s has no usable creation time", a.RequestID)
 		}
+		if n > 0 && created.After(prev) {
+			newestFirst = false
+		}
+		prev, n = created, n+1
 		if created.Before(notBefore.Add(-time.Minute)) {
-			continue // older than the payment: not its request
+			// Older than the payment: not its request. When every request read so far, across at
+			// least one page boundary, was in newest-first order, nothing after this can be newer:
+			// stop. If the order is not proven, read on to the end.
+			if newestFirst && n > findPageSize {
+				break
+			}
+			continue
 		}
 		if a.PaymentMethod != pm || a.RecipientID != r.RecipientID || int64(math.Round(a.Amount*100)) != r.Cents {
 			continue
@@ -250,4 +273,17 @@ func (m *Mercury) FindRequest(ctx context.Context, r SendReq, notBefore time.Tim
 		return out, nil
 	}
 	return Found{}, ErrAmbiguousLookup
+}
+
+// fromSDKMethod is the inverse of sdkMethod; a method Gate has no name for is "".
+func fromSDKMethod(m mercury.SendMoneyPaymentMethod) Method {
+	switch m {
+	case mercury.SendMoneyPaymentMethodACH:
+		return MethodACH
+	case mercury.SendMoneyPaymentMethodDomesticWire:
+		return MethodWire
+	case mercury.SendMoneyPaymentMethodRealTimePayment:
+		return MethodRTP
+	}
+	return ""
 }

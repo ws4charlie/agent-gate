@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -32,10 +33,14 @@ type Payment struct {
 	SubmitUnconfirmed bool
 	// UnconfirmedAt is when it became unconfirmed; Alarm is what a person has to look at
 	// (see the Alarm* codes) and AlarmAt when it was raised.
-	UnconfirmedAt        *time.Time
-	Alarm                string
-	AlarmAt              *time.Time
-	alarmNow             bool // set by the change that raises the alarm, for its audit row
+	UnconfirmedAt *time.Time
+	Alarm         string
+	AlarmAt       *time.Time
+	alarmNow      bool // set by the change that raises the alarm, for its audit row
+	// ResendBlocked: the bank refused a resend that may duplicate an earlier request, so nothing
+	// more is sent for this payment; a person resolves it. LastLookupAt is when the bank was last asked.
+	ResendBlocked        bool
+	LastLookupAt         *time.Time
 	Purpose              Purpose
 	CreatedAt, UpdatedAt time.Time
 	SentAt               *time.Time
@@ -60,25 +65,30 @@ var ErrIllegal = errors.New("bank: illegal state change")
 // Store keeps payments and their event chain.
 type Store struct {
 	pool *pgxpool.Pool
-	now  func() time.Time
+	now  atomic.Pointer[func() time.Time] // swapped by SetClock while requests run (tests)
 }
 
-func NewStore(pool *pgxpool.Pool) *Store { return &Store{pool: pool, now: time.Now} }
+func NewStore(pool *pgxpool.Pool) *Store {
+	s := &Store{pool: pool}
+	f := time.Now
+	s.now.Store(&f)
+	return s
+}
 
 // SetClock replaces the clock (tests).
-func (s *Store) SetClock(f func() time.Time) { s.now = f }
+func (s *Store) SetClock(f func() time.Time) { s.now.Store(&f) }
 
-func (s *Store) at() time.Time { return s.now().UTC().Truncate(time.Microsecond) }
+func (s *Store) at() time.Time { return (*s.now.Load())().UTC().Truncate(time.Microsecond) }
 
 const cols = `id, account_id, agent_id, idem_key, fingerprint, recipient_id, amount_nanos, memo, task_id, state, rule,
-	hold_id, mercury_request_id, mercury_txn_id, created_at, updated_at, sent_at, bank_env, method, purpose_category, purpose_info, duplicate_override, submit_unconfirmed, unconfirmed_at, alarm, alarm_at`
+	hold_id, mercury_request_id, mercury_txn_id, created_at, updated_at, sent_at, bank_env, method, purpose_category, purpose_info, duplicate_override, submit_unconfirmed, unconfirmed_at, alarm, alarm_at, resend_blocked, last_lookup_at`
 
 func scan(row pgx.Row) (Payment, error) {
 	var p Payment
 	var amt int64
 	var st, method string
 	err := row.Scan(&p.ID, &p.AccountID, &p.AgentID, &p.IdemKey, &p.Fingerprint, &p.RecipientID, &amt, &p.Memo, &p.TaskID, &st,
-		&p.Rule, &p.HoldID, &p.RequestID, &p.TxnID, &p.CreatedAt, &p.UpdatedAt, &p.SentAt, &p.Env, &method, &p.Purpose.Category, &p.Purpose.AdditionalInfo, &p.DuplicateOverride, &p.SubmitUnconfirmed, &p.UnconfirmedAt, &p.Alarm, &p.AlarmAt)
+		&p.Rule, &p.HoldID, &p.RequestID, &p.TxnID, &p.CreatedAt, &p.UpdatedAt, &p.SentAt, &p.Env, &method, &p.Purpose.Category, &p.Purpose.AdditionalInfo, &p.DuplicateOverride, &p.SubmitUnconfirmed, &p.UnconfirmedAt, &p.Alarm, &p.AlarmAt, &p.ResendBlocked, &p.LastLookupAt)
 	p.Amount, p.State, p.Method = money.Nanos(amt), State(st), Method(method)
 	return p, err
 }
@@ -150,10 +160,10 @@ func (s *Store) Create(ctx context.Context, p Payment, actor string, detail map[
 		return Payment{}, false, err
 	}
 	defer tx.Rollback(ctx)
-	tag, err := tx.Exec(ctx, `INSERT INTO bank_payments (`+cols+`) VALUES (`+placeholders(26)+`)
+	tag, err := tx.Exec(ctx, `INSERT INTO bank_payments (`+cols+`) VALUES (`+placeholders(28)+`)
 		ON CONFLICT (account_id, agent_id, idem_key) DO NOTHING`,
 		p.ID, p.AccountID, p.AgentID, p.IdemKey, p.Fingerprint, p.RecipientID, int64(p.Amount), p.Memo, p.TaskID, string(p.State), p.Rule,
-		p.HoldID, p.RequestID, p.TxnID, p.CreatedAt, p.UpdatedAt, p.SentAt, p.Env, string(p.Method), p.Purpose.Category, p.Purpose.AdditionalInfo, p.DuplicateOverride, p.SubmitUnconfirmed, p.UnconfirmedAt, p.Alarm, p.AlarmAt)
+		p.HoldID, p.RequestID, p.TxnID, p.CreatedAt, p.UpdatedAt, p.SentAt, p.Env, string(p.Method), p.Purpose.Category, p.Purpose.AdditionalInfo, p.DuplicateOverride, p.SubmitUnconfirmed, p.UnconfirmedAt, p.Alarm, p.AlarmAt, p.ResendBlocked, p.LastLookupAt)
 	if err != nil {
 		return Payment{}, false, err
 	}
@@ -261,6 +271,8 @@ type Change struct {
 	Unconfirmed *bool
 	// Alarm, when set, raises an alarm on the payment (one of the Alarm* codes).
 	Alarm string
+	// BlockResend stops all further resends of the payment's request.
+	BlockResend bool
 }
 
 // Transition moves a payment to `to` and appends the event and the audit row
@@ -340,14 +352,17 @@ func (s *Store) apply(ctx context.Context, id string, to State, actor string, de
 			p.UnconfirmedAt = &now
 		}
 	}
+	if ch.BlockResend {
+		p.ResendBlocked = true
+	}
 	if ch.Alarm != "" {
 		p.Alarm, p.AlarmAt, p.alarmNow = ch.Alarm, &now, true
 	}
 	if to == Sent && p.SentAt == nil {
 		p.SentAt = &now
 	}
-	if _, err := tx.Exec(ctx, `UPDATE bank_payments SET state=$2, rule=$3, mercury_request_id=$4, mercury_txn_id=$5, updated_at=$6, sent_at=$7, hold_id=$8, submit_unconfirmed=$9, unconfirmed_at=$10, alarm=$11, alarm_at=$12 WHERE id=$1`,
-		id, string(p.State), p.Rule, p.RequestID, p.TxnID, p.UpdatedAt, p.SentAt, p.HoldID, p.SubmitUnconfirmed, p.UnconfirmedAt, p.Alarm, p.AlarmAt); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE bank_payments SET state=$2, rule=$3, mercury_request_id=$4, mercury_txn_id=$5, updated_at=$6, sent_at=$7, hold_id=$8, submit_unconfirmed=$9, unconfirmed_at=$10, alarm=$11, alarm_at=$12, resend_blocked=$13 WHERE id=$1`,
+		id, string(p.State), p.Rule, p.RequestID, p.TxnID, p.UpdatedAt, p.SentAt, p.HoldID, p.SubmitUnconfirmed, p.UnconfirmedAt, p.Alarm, p.AlarmAt, p.ResendBlocked); err != nil {
 		return Payment{}, false, err
 	}
 	if err := writeEvent(ctx, tx, p, from, to, actor, js(stamped(p, detail)), now); err != nil {
@@ -378,20 +393,28 @@ func placeholders(n int) string {
 	return strings.Join(out, ",")
 }
 
-// Lease takes the right to file this payment's request at the bank for ttl. Only one
-// holder at a time: the request handler and the poller both file requests, and a
-// second sender could send a request the first has not finished with.
-func (s *Store) Lease(ctx context.Context, id string, ttl time.Duration) (bool, error) {
-	tag, err := s.pool.Exec(ctx, `UPDATE bank_payments SET submit_lease_until=$2
-		WHERE id=$1 AND (submit_lease_until IS NULL OR submit_lease_until < $3)`, id, s.at().Add(ttl), s.at())
+// Lease takes the right to file this payment's request at the bank for ttl, and returns the
+// token that proves it. Only one holder at a time: the request handler and the poller both
+// file requests. ok=false means someone else holds it.
+func (s *Store) Lease(ctx context.Context, id string, ttl time.Duration) (token string, ok bool, err error) {
+	token = uuid.NewString()
+	tag, err := s.pool.Exec(ctx, `UPDATE bank_payments SET submit_lease_until=$2, submit_lease_token=$4
+		WHERE id=$1 AND (submit_lease_until IS NULL OR submit_lease_until < $3)`, id, s.at().Add(ttl), s.at(), token)
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
-	return tag.RowsAffected() == 1, nil
+	return token, tag.RowsAffected() == 1, nil
 }
 
-// Unlease gives the right back.
-func (s *Store) Unlease(ctx context.Context, id string) error {
-	_, err := s.pool.Exec(ctx, `UPDATE bank_payments SET submit_lease_until=NULL WHERE id=$1`, id)
+// Unlease gives the right back, but only to the holder it was given to: a sender whose lease
+// ran out and was taken by another must not clear the new holder's lease.
+func (s *Store) Unlease(ctx context.Context, id, token string) error {
+	_, err := s.pool.Exec(ctx, `UPDATE bank_payments SET submit_lease_until=NULL, submit_lease_token='' WHERE id=$1 AND submit_lease_token=$2`, id, token)
+	return err
+}
+
+// TouchLookup records that the bank was just asked about this payment's request.
+func (s *Store) TouchLookup(ctx context.Context, id string) error {
+	_, err := s.pool.Exec(ctx, `UPDATE bank_payments SET last_lookup_at=$2 WHERE id=$1`, id, s.at())
 	return err
 }

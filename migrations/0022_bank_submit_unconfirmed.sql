@@ -7,6 +7,11 @@ ALTER TABLE bank_payments
     ADD COLUMN unconfirmed_at      timestamptz,
     -- one sender at a time: the request handler and the poller both file requests
     ADD COLUMN submit_lease_until  timestamptz,
+    -- who holds it: only the holder may give it back
+    ADD COLUMN submit_lease_token  text        NOT NULL DEFAULT '',
+    -- after the bank refused a resend that may duplicate an earlier request: no more resends
+    ADD COLUMN resend_blocked      boolean     NOT NULL DEFAULT false,
+    ADD COLUMN last_lookup_at      timestamptz,
     -- an alarm is a flag for a person: what is wrong, and when it was raised
     ADD COLUMN alarm               text        NOT NULL DEFAULT '',
     ADD COLUMN alarm_at            timestamptz;

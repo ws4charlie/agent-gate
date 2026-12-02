@@ -64,9 +64,13 @@ func NewFake() *Fake {
 	return &Fake{byKey: map[string]string{}, requests: map[string]*Request{}, txns: map[string]*Txn{}}
 }
 
-func (f *Fake) RequestSend(_ context.Context, r SendReq) (Request, error) {
+func (f *Fake) RequestSend(ctx context.Context, r SendReq) (Request, error) {
 	if f.Delay > 0 {
-		time.Sleep(f.Delay)
+		select {
+		case <-time.After(f.Delay):
+		case <-ctx.Done():
+			return Request{}, ctx.Err()
+		}
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -85,7 +89,7 @@ func (f *Fake) RequestSend(_ context.Context, r SendReq) (Request, error) {
 	f.n++
 	id := fmt.Sprintf("req-%d", f.n)
 	f.byKey[r.IdempotencyKey] = id
-	f.requests[id] = &Request{ID: id, Status: ReqPending, Tag: r.ExternalMemo}
+	f.requests[id] = &Request{ID: id, Status: ReqPending, Tag: r.ExternalMemo, Method: r.Method.Norm(), RecipientID: r.RecipientID, Cents: r.Cents}
 	f.Sent++
 	if f.LoseAnswers > 0 {
 		f.LoseAnswers--

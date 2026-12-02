@@ -82,3 +82,35 @@ func TestBankShowPrintsAllNotes(t *testing.T) {
 		t.Fatalf("list:\n%s", list)
 	}
 }
+
+// bank resolve ends a held payment by hand; it needs a name and exactly one of --adopt / --fail.
+func TestBankResolveCLI(t *testing.T) {
+	c := newCLI(t)
+	ctx := context.Background()
+	store := bank.NewStore(c.pool)
+	p, _, err := store.Create(ctx, bank.Payment{AccountID: c.acct, AgentID: "ag", IdemKey: "h", Fingerprint: "h", RecipientID: "r", Amount: 1_000_000_000,
+		State: bank.AwaitingBankApproval, Method: bank.MethodRTP}, "t", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	yes := true
+	if _, err := store.Note(ctx, p.ID, "t", nil, bank.Change{Unconfirmed: &yes}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.run("bank", "resolve", p.ID, "--by", "bob"); err == nil {
+		t.Fatal("resolved with neither --adopt nor --fail")
+	}
+	if _, err := c.run("bank", "resolve", p.ID, "--adopt", "x", "--fail", "--by", "bob"); err == nil {
+		t.Fatal("resolved with both")
+	}
+	if _, err := c.run("bank", "resolve", p.ID, "--adopt", "x", "--by", "bob"); err == nil {
+		t.Fatal("adopted with no bank rail configured")
+	}
+	out, err := c.run("bank", "resolve", p.ID, "--fail", "--by", "bob")
+	if err != nil || !strings.Contains(out, "failed") {
+		t.Fatalf("%v %q", err, out)
+	}
+	if got, _ := store.Get(ctx, p.ID); got.State != bank.Failed || got.Rule != "resolved_failed" {
+		t.Fatalf("%+v", got)
+	}
+}

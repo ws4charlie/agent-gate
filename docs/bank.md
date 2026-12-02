@@ -78,7 +78,11 @@ An RTP is a payment with `method: "rtp"`: tool `mercury/rtp`, network `rtp`, its
 - **Refused after an unclear answer:** if Mercury refuses the resend with a 4xx, the first request may already be there, so the payment is not failed. It stays held and an alarm is raised. Only a refusal of a first, clean attempt ends the payment `failed`.
 - **Too long:** a payment unconfirmed for more than 15 minutes raises an alarm.
 
-One sender files a payment's request at a time, so the request that created it and the poller cannot both send. Two payments can never share a Mercury request.
+One sender files a payment's request at a time (a lease on the payment, given back only by its holder), so the request that created it and the poller cannot both send. A send is cut after 45 seconds and is not retried inside the Mercury client; the lease lasts the send timeout plus 30 seconds. Two payments can never share a Mercury request. A payment that has an alarm is asked about at most every ten minutes. After the bank has refused a resend (`rejected_after_unclear`) nothing more is ever sent for that payment, whatever other alarm follows.
+
+**Ending a held payment by hand.** A person who has looked at the payment at the bank runs `agentgate bank resolve <payment_id> --adopt <mercury_request_id> --by <name>` or `--fail --by <name>`. `--adopt` reads the request and refuses it unless its method, recipient and amount match the payment and it carries no other payment's tag. `--fail` ends the payment `failed` and frees its hold. Both are written to the chain and the audit as `human:<name>`.
+
+**The first live RTP.** Before relying on the lookup, confirm that Mercury accepts and returns `externalMemo` for an RTP: this was checked on an ACH request in the sandbox, not on an RTP, because the sandbox completes none. Until it is confirmed, an unconfirmed RTP ends in an alarm for a human.
 
 **States.** The same as a wire up to `sent`: a failure before it is sent ends `failed`. After that:
 
