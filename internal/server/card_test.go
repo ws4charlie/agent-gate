@@ -374,3 +374,31 @@ func TestCardPurchaseRefreshesAStaleStatus(t *testing.T) {
 		t.Fatalf("%d %v", code, m)
 	}
 }
+
+// P2/3: a replay never reuses a released hold.
+func TestCardReplayNeverReusesAReleasedHold(t *testing.T) {
+	c := newCardEnv(t)
+	ctx := context.Background()
+	if code, _ := c.buy(c.card.ID, "60", "OpenAI", "big"); code != http.StatusAccepted {
+		t.Fatalf("%d", code)
+	}
+	var hold string
+	if err := c.pool.QueryRow(ctx, `SELECT hold_id FROM card_purchases WHERE idem_key='big'`).Scan(&hold); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.pool.Exec(ctx, `DELETE FROM approvals`); err != nil { // the queue step never happened
+		t.Fatal(err)
+	}
+	if _, err := c.led.Release(ctx, hold, "release:"+hold, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if code, m := c.buy(c.card.ID, "60", "OpenAI", "big"); code != http.StatusConflict {
+		t.Fatalf("%d %v", code, m)
+	}
+	var st string
+	_ = c.pool.QueryRow(ctx, `SELECT state FROM card_purchases WHERE idem_key='big'`).Scan(&st)
+	if st != "failed" {
+		t.Fatalf("state %s", st)
+	}
+	c.ledgerAudit()
+}

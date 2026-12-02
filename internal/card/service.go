@@ -44,6 +44,10 @@ type Service struct {
 	// whose approval was denied or expired does not wait forever.
 	Approvals ApprovalFinder
 	Log       *slog.Logger
+	// ApprovalTTL is how long a Gate approval waits for a person (the server's
+	// ApprovalTTL; default approval.DefaultTTL). A purchase with no approval row
+	// after that long is failed.
+	ApprovalTTL time.Duration
 	// MercuryAccount is the Mercury account cards must be on. A card on another
 	// account is not registered. Empty: not checked.
 	MercuryAccount string
@@ -81,6 +85,13 @@ func (s *Service) window() time.Duration {
 		return s.Window
 	}
 	return DefaultWindow
+}
+
+func (s *Service) approvalTTL() time.Duration {
+	if s.ApprovalTTL > 0 {
+		return s.ApprovalTTL
+	}
+	return approval.DefaultTTL
 }
 
 func (s *Service) lookback() time.Duration {
@@ -206,7 +217,7 @@ func (s *Service) Register(ctx context.Context, accountID, cardID, kind string, 
 	if err != nil {
 		return Card{}, fmt.Errorf("card: reading %s from Mercury: %w", cardID, err)
 	}
-	if s.MercuryAccount != "" && b.AccountID != "" && b.AccountID != s.MercuryAccount {
+	if s.MercuryAccount != "" && b.AccountID != s.MercuryAccount { // no account id from Mercury is not a pass
 		return Card{}, fmt.Errorf("card: %s is not on the configured Mercury account", cardID)
 	}
 	if b.AgentCard != (kind == KindAgentCard) {
@@ -288,9 +299,13 @@ func (s *Service) Reconcile(ctx context.Context) (Report, error) {
 			p := cands[i]
 			cands = append(cands[:i], cands[i+1:]...) // used up, or not available: not a candidate again
 			np, changed, err := s.Store.Transition(ctx, p.ID, PurchaseMatched, "reconciler", map[string]any{"txn_id": t.ID, "amount_cents": t.Cents, "merchant": t.Merchant},
-				Change{MatchedTx: t.ID}, func(ctx context.Context, tx pgx.Tx, p *Purchase) error {
+				Change{MatchedTx: t.ID, Swipe: &SwipeRecord{Txn: t, Detail: map[string]any{"purchase_id": p.ID}}}, func(ctx context.Context, tx pgx.Tx, p *Purchase) error {
 					return s.Charges.CloseChargeTx(ctx, tx, p.HoldID, money.Nanos(t.Cents)*10_000_000)
 				})
+			if errors.Is(err, ErrSwipeTaken) {
+				matched = true // the swipe is matched already; nothing more to do for it
+				break
+			}
 			if errors.Is(err, ErrIllegal) || (err == nil && !changed) {
 				continue // someone else got it first: look at the next candidate
 			}
@@ -298,9 +313,6 @@ func (s *Service) Reconcile(ctx context.Context) (Report, error) {
 				return rep, fmt.Errorf("card reconcile: purchase %s: %w", p.ID, err)
 			}
 			s.freeHold(ctx, np)
-			if _, err := s.Store.RecordSwipe(ctx, t, ResultMatched, p.ID, p.AccountID, p.AgentID, "reconciler", map[string]any{"purchase_id": p.ID}); err != nil {
-				return rep, err
-			}
 			rep.Matched++
 			matched = true
 		}
@@ -393,11 +405,15 @@ func (s *Service) Sweep(ctx context.Context) (int, error) {
 			}
 			switch {
 			case !found:
+				// no approval row: the request died between the claim and the queue
+				if s.now().Sub(p.UpdatedAt) > s.approvalTTL() {
+					to, rule = PurchaseFailed, "approval_missing"
+				}
 			case a.Status == approval.Denied:
 				to, rule = PurchaseRefused, "approval_denied"
 			case a.Status == approval.Expired || ((a.Status == approval.Pending || a.Status == approval.Approved) && !s.now().Before(a.ExpiresAt)):
 				to, rule = PurchaseFailed, "approval_expired"
-			case a.Status == approval.Consumed && s.now().Sub(p.UpdatedAt) > LostApprovalTTL:
+			case a.Status == approval.Consumed && a.ConsumedAt != nil && s.now().Sub(*a.ConsumedAt) > LostApprovalTTL:
 				to, rule = PurchaseFailed, "approval_lost"
 			}
 		}
@@ -434,8 +450,9 @@ func (s *Service) Run(ctx context.Context, every time.Duration) {
 		case <-t.C:
 			if rep, err := s.Reconcile(ctx); err != nil {
 				s.log().Error("card reconcile", "err", err)
-			} else if rep.Matched+rep.Unmatched+rep.Expired > 0 {
-				s.log().Info("card reconcile", "seen", rep.Seen, "matched", rep.Matched, "unmatched", rep.Unmatched, "expired", rep.Expired)
+			} else if rep.Matched+rep.Unmatched+rep.UnknownCard+rep.Expired+rep.Swept > 0 {
+				s.log().Info("card reconcile", "seen", rep.Seen, "matched", rep.Matched, "unmatched", rep.Unmatched,
+					"unknown_card", rep.UnknownCard, "expired", rep.Expired, "swept", rep.Swept)
 			}
 		}
 	}
@@ -455,7 +472,9 @@ func (s *Service) Fresh(ctx context.Context, c Card) Card {
 	if s.Rail == nil || s.now().Sub(c.UpdatedAt) <= s.statusMaxAge() {
 		return c
 	}
-	b, err := s.Rail.Get(ctx, c.ID)
+	gctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	b, err := s.Rail.Get(gctx, c.ID)
 	if err != nil {
 		s.log().Warn("card status not refreshed; using the stored one", "card", c.ID, "stored_status", c.Status, "err", err)
 		return c

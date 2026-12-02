@@ -101,6 +101,9 @@ type Store struct {
 	pool *pgxpool.Pool
 	led  *ledger.Postgres
 	now  func() time.Time
+	// FaultInMatch is for tests: called inside the match transaction, between
+	// the purchase update and the swipe record. An error rolls both back.
+	FaultInMatch func() error
 }
 
 func NewStore(pool *pgxpool.Pool) *Store {
@@ -300,7 +303,9 @@ func (s *Store) PurchaseEvents(ctx context.Context, id string) ([]PurchaseEvent,
 // it has its hold entry and the ledger audit holds. No money is reserved. The
 // key carries the agent: two agents may use the same idempotency key.
 func (s *Store) MarkerHold(ctx context.Context, account, agent, idem string, ttl time.Duration) (string, error) {
-	h, err := s.led.ReserveMarker(ctx, account, "card:"+agent+":"+idem, ttl)
+	// Length-prefixed, so ids that contain ":" cannot make two different
+	// (agent, key) pairs build the same string.
+	h, err := s.led.ReserveMarker(ctx, account, fmt.Sprintf("card:%d:%s:%d:%s", len(agent), agent, len(idem), idem), ttl)
 	return h.ID, err
 }
 
@@ -317,7 +322,19 @@ type Change struct {
 	MatchedTx string
 	// Expect: the swipe window, set when the purchase becomes expected.
 	Window time.Duration
+	// Swipe, with a move to matched, records the swipe in the same transaction:
+	// the purchase and the transaction are consumed together or not at all.
+	Swipe *SwipeRecord
 }
+
+// SwipeRecord is the swipe a match consumes.
+type SwipeRecord struct {
+	Txn    Txn
+	Detail map[string]any
+}
+
+// ErrSwipeTaken is returned when the swipe was already matched to another purchase.
+var ErrSwipeTaken = errors.New("card: that swipe is already matched to another purchase")
 
 // Money is work that must commit with the state change, in its transaction.
 type Money func(ctx context.Context, tx pgx.Tx, p *Purchase) error
@@ -382,6 +399,16 @@ func (s *Store) Transition(ctx context.Context, id string, to PurchaseState, act
 	if err := writePurchaseEvent(ctx, tx, p, from, to, actor, js(detail), now); err != nil {
 		return Purchase{}, false, err
 	}
+	if ch.Swipe != nil {
+		if s.FaultInMatch != nil {
+			if err := s.FaultInMatch(); err != nil {
+				return Purchase{}, false, err
+			}
+		}
+		if _, err := recordSwipeTx(ctx, tx, now, ch.Swipe.Txn, ResultMatched, p.ID, p.AccountID, p.AgentID, actor, ch.Swipe.Detail); err != nil {
+			return Purchase{}, false, err
+		}
+	}
 	return p, true, tx.Commit(ctx)
 }
 
@@ -434,9 +461,16 @@ func (s *Store) RecordSwipe(ctx context.Context, t Txn, result, purchaseID, acco
 		return false, err
 	}
 	defer tx.Rollback(ctx)
-	now := s.at()
+	changed, err := recordSwipeTx(ctx, tx, s.at(), t, result, purchaseID, account, agent, actor, detail)
+	if err != nil || !changed {
+		return false, err
+	}
+	return true, tx.Commit(ctx)
+}
+
+func recordSwipeTx(ctx context.Context, tx pgx.Tx, now time.Time, t Txn, result, purchaseID, account, agent, actor string, detail map[string]any) (bool, error) {
 	var cur, curP string
-	err = tx.QueryRow(ctx, `SELECT result, purchase_id FROM card_swipes WHERE txn_id=$1 FOR UPDATE`, t.ID).Scan(&cur, &curP)
+	err := tx.QueryRow(ctx, `SELECT result, purchase_id FROM card_swipes WHERE txn_id=$1 FOR UPDATE`, t.ID).Scan(&cur, &curP)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		if _, err := tx.Exec(ctx, `INSERT INTO card_swipes (txn_id, card_id, amount_cents, merchant, status, swiped_at, result, purchase_id, first_seen, updated_at)
@@ -448,7 +482,10 @@ func (s *Store) RecordSwipe(ctx context.Context, t Txn, result, purchaseID, acco
 	case cur == result && curP == purchaseID:
 		return false, nil
 	case cur == ResultMatched:
-		return false, nil // a matched swipe is never overwritten, by another purchase or by "unmatched"
+		if result == ResultMatched {
+			return false, ErrSwipeTaken
+		}
+		return false, nil // a matched swipe is never overwritten by "unmatched"
 	default:
 		if _, err := tx.Exec(ctx, `UPDATE card_swipes SET result=$2, purchase_id=$3, status=$4, updated_at=$5 WHERE txn_id=$1`, t.ID, result, purchaseID, t.Status, now); err != nil {
 			return false, err
@@ -469,7 +506,7 @@ func (s *Store) RecordSwipe(ctx context.Context, t Txn, result, purchaseID, acco
 	if err := writeAudit(ctx, tx, "cardswipe:"+t.ID, account, agent, "card_swipe_"+result, rule, "", now); err != nil {
 		return false, err
 	}
-	return true, tx.Commit(ctx)
+	return true, nil
 }
 
 func (s *Store) Swipes(ctx context.Context, onlyUnmatched bool, limit int) ([]Swipe, error) {
@@ -514,18 +551,27 @@ func (s *Store) SetHold(ctx context.Context, id, holdID string) error {
 const reconcileLock = "card:reconcile"
 
 // LockReconcile takes the lock that makes reconciliation passes take turns,
-// across processes too, and returns the function that gives it back. It holds
-// one connection until then.
+// across processes too, and returns the function that gives it back. It is a
+// session-level advisory lock on a connection of its own, so no transaction
+// stays open across the call to Mercury.
 func (s *Store) LockReconcile(ctx context.Context) (func(), error) {
-	tx, err := s.pool.Begin(ctx)
+	conn, err := s.pool.Acquire(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, reconcileLock); err != nil {
-		_ = tx.Rollback(context.WithoutCancel(ctx))
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock(hashtextextended($1, 0))`, reconcileLock); err != nil {
+		conn.Release()
 		return nil, err
 	}
-	return func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }, nil
+	return func() {
+		uctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if _, err := conn.Exec(uctx, `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, reconcileLock); err != nil {
+			_ = conn.Hijack().Close(uctx) // closing the session drops the lock
+			return
+		}
+		conn.Release()
+	}, nil
 }
 
 // InStates returns the purchases in any of the given states, oldest first.
@@ -570,4 +616,17 @@ func (s *Store) ForgetIssue(ctx context.Context, key string) error {
 func (s *Store) RefreshCard(ctx context.Context, id string, b BankCard) (Card, error) {
 	return scanCard(s.pool.QueryRow(ctx, `UPDATE cards SET status=$2, last4=$3, nickname=$4, mercury_limit_cents=$5, mercury_limit_interval=$6, updated_at=$7
 		WHERE id=$1 RETURNING `+cardCols, id, b.Status, b.Last4, b.Nickname, b.LimitCents, b.Interval, s.at()))
+}
+
+// HoldStatus returns the ledger status of a hold ("" when there is none).
+func (s *Store) HoldStatus(ctx context.Context, holdID string) (string, error) {
+	if holdID == "" {
+		return "", nil
+	}
+	var st string
+	err := s.pool.QueryRow(ctx, `SELECT status FROM holds WHERE id=$1`, holdID).Scan(&st)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return st, err
 }

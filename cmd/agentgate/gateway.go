@@ -202,7 +202,7 @@ func serve(ctx context.Context, args []string, stdout io.Writer) error {
 	}
 	if *cf.on {
 		if err := cardsProductionGuard(*cf.baseURL); err != nil {
-			return err
+			return fmt.Errorf("--cards: %w", err)
 		}
 		cs, _, err := newCardService(*cf.baseURL, *cf.account, pool, led, srv.Agents, log)
 		if err != nil {

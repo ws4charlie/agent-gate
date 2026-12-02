@@ -50,6 +50,7 @@ CREATE TABLE card_purchases (
     expires_at    timestamptz,                -- end of the swipe window
     UNIQUE (agent_id, idem_key)   -- a key belongs to one agent, as an approval's does
 );
+CREATE INDEX card_purchases_hold ON card_purchases (hold_id) WHERE hold_id <> ''; -- the ledger reconciler looks a hold up here
 CREATE INDEX card_purchases_open ON card_purchases (card_id, state) WHERE state = 'expected';
 
 CREATE TABLE card_purchase_events (

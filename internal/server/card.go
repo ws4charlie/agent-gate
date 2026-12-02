@@ -243,6 +243,21 @@ func (c *call) cardPurchase() {
 	// The purchase hangs its budget charge and its approval on a zero-amount
 	// marker hold: no money is reserved. It lives through the approval wait and
 	// the swipe window.
+	if row.HoldID != "" {
+		// A replay never reuses a hold that is gone (released with a denied or
+		// expired approval, or by a sweep): the purchase fails.
+		if st, err := cs.Store.HoldStatus(dctx, row.HoldID); err != nil || st != "active" {
+			if err != nil {
+				s.Log.Error("card hold status", "request_id", c.ev.RequestID, "err", err)
+				c.fail(http.StatusInternalServerError, audit.StatusInternal, "internal_error", "internal error", nil)
+				return
+			}
+			_, _ = move(card.PurchaseFailed, card.Change{Rule: "hold_not_active"}, nil)
+			c.fail(http.StatusConflict, audit.StatusDuplicate, "purchase_failed", "the hold of this purchase is no longer active; send a new request with a new idempotency_key",
+				map[string]any{"purchase_id": row.ID, "rule": "hold_not_active"})
+			return
+		}
+	}
 	if row.HoldID == "" {
 		hid, err := cs.Store.MarkerHold(dctx, acct, agent.ID, idem, s.ApprovalTTL+cs.WindowFor()+time.Hour)
 		if err == nil {

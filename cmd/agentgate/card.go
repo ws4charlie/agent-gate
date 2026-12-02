@@ -63,7 +63,7 @@ func cardsProductionGuard(base string) error {
 	if bank.IsSandbox(base) || envBool("AG_CARDS_PRODUCTION") {
 		return nil
 	}
-	return fmt.Errorf("--cards: the Mercury base URL %q is not the sandbox; set AG_CARDS_PRODUCTION=true to run the card side on the live account on purpose", base)
+	return fmt.Errorf("the Mercury base URL %q is not the sandbox; set AG_CARDS_PRODUCTION=true to use the card side on the live account on purpose", base)
 }
 
 func usdToCents(s string) (int64, error) {
@@ -113,6 +113,11 @@ func cardCmd(ctx context.Context, args []string, stdout io.Writer) error {
 	}
 	if sub == "issue" && !bank.IsSandbox(*base) {
 		return card.ErrNotSandbox
+	}
+	if sub == "register" || sub == "reconcile" { // the other subcommands that talk to Mercury
+		if err := cardsProductionGuard(*base); err != nil {
+			return fmt.Errorf("card %s: %w", sub, err)
+		}
 	}
 	_, pool, err := c.open(ctx, rest)
 	if err != nil {

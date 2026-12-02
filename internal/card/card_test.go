@@ -648,6 +648,9 @@ func TestSweepFinishesPurchasesThatCannotMoveOn(t *testing.T) {
 	if ok, err := q.Store.Consume(ctx, a3.ID); err != nil || !ok { // a crash right after this
 		t.Fatal(ok, err)
 	}
+	if _, err := r.pool.Exec(ctx, `UPDATE approvals SET consumed_at = $2 WHERE id=$1`, a3.ID, r.now().Add(-time.Hour)); err != nil {
+		t.Fatal(err) // spent an hour ago on the rig's clock
+	}
 	waiting, _ := r.awaiting(c, time.Hour) // a person has not decided: stays
 	// a received purchase whose request is gone
 	rkey := "orphan"
@@ -656,10 +659,10 @@ func TestSweepFinishesPurchasesThatCannotMoveOn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n, err := r.svc.Sweep(ctx); err != nil || n != 2 { // the denied and the expired approval so far
+	if n, err := r.svc.Sweep(ctx); err != nil || n != 3 { // the denied, the expired and the long-lost approval
 		t.Fatalf("swept %d %v", n, err)
 	}
-	if r.state(expired.ID) != PurchaseFailed || r.state(waiting.ID) != PurchaseAwaitingApproval || r.state(consumed.ID) != PurchaseAwaitingApproval {
+	if r.state(expired.ID) != PurchaseFailed || r.state(waiting.ID) != PurchaseAwaitingApproval || r.state(consumed.ID) != PurchaseFailed {
 		t.Fatalf("%s %s %s", r.state(expired.ID), r.state(waiting.ID), r.state(consumed.ID))
 	}
 	r.advance(ReceivedTTL + time.Minute)
@@ -776,5 +779,124 @@ func TestMercuryErrorsCarryNoBodyData(t *testing.T) {
 	_, err = m.Get(context.Background(), "teapot")
 	if !errors.As(err, &he) || he.Status != 418 || he.Code != "tooMuch" {
 		t.Errorf("status and code are kept: %v", err)
+	}
+}
+
+// ---- fix2 ----
+
+// P2/1: an approval consumed just now, on a purchase that has waited long, is
+// a live request: the sweep leaves it alone.
+func TestSweepLeavesAFreshlyConsumedApprovalAlone(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	r.clock.Store(time.Now().UnixNano()) // approvals use the wall clock; so does this test
+	c := r.debitCard()
+	p, a := r.awaiting(c, time.Hour)
+	if _, err := r.pool.Exec(ctx, `UPDATE card_purchases SET updated_at = $2 WHERE id=$1`, p.ID, r.now().Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	q := &approval.Queue{Store: approval.NewStore(r.pool), Ledger: ledger.New(r.pool)}
+	if _, err := q.Allow(ctx, a.ID, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := q.Store.Consume(ctx, a.ID); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if n, err := r.svc.Sweep(ctx); err != nil || n != 0 || r.state(p.ID) != PurchaseAwaitingApproval {
+		t.Fatalf("swept %d, state %s, %v: the replay that spent the approval is still running", n, r.state(p.ID), err)
+	}
+	// ...but if it is still stuck long after, it is lost
+	r.advance(LostApprovalTTL + time.Minute)
+	if _, err := r.svc.Sweep(ctx); err != nil || r.state(p.ID) != PurchaseFailed {
+		t.Fatalf("%s %v", r.state(p.ID), err)
+	}
+}
+
+// P2/2: a crash between the match and the swipe record cannot consume one
+// swipe twice: the two are one transaction.
+func TestCrashInMatchConsumesNothing(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	c := r.debitCard()
+	a := r.purchase(c.ID, 10_00, "Vercel")
+	r.advance(time.Minute)
+	b := r.purchase(c.ID, 10_00, "Vercel")
+	r.advance(time.Minute)
+	r.fake.AddTxn(Txn{ID: "T", CardID: c.ID, Cents: 10_00, Merchant: "Vercel", At: r.now()})
+
+	r.svc.Store.FaultInMatch = func() error { return errors.New("crash") }
+	if _, err := r.svc.Reconcile(ctx); err == nil {
+		t.Fatal("the injected crash was not seen")
+	}
+	if r.state(a.ID) != PurchaseExpected || r.state(b.ID) != PurchaseExpected {
+		t.Fatalf("a=%s b=%s: the match must have rolled back with the swipe", r.state(a.ID), r.state(b.ID))
+	}
+	r.svc.Store.FaultInMatch = nil
+	if rep := r.reconcile(); rep.Matched != 1 {
+		t.Fatalf("%+v", rep)
+	}
+	if r.state(a.ID) != PurchaseMatched || r.state(b.ID) != PurchaseExpected {
+		t.Fatalf("T must match the older purchase only: a=%s b=%s", r.state(a.ID), r.state(b.ID))
+	}
+	var n int
+	_ = r.pool.QueryRow(ctx, `SELECT count(*) FROM card_purchases WHERE matched_txn='T'`).Scan(&n)
+	if n != 1 {
+		t.Fatalf("T is on %d purchases", n)
+	}
+	r.ledgerAudit()
+}
+
+// P2/3: an awaiting purchase with no approval row (the request died between
+// the claim and the queue) is failed after the approval's time.
+func TestSweepFailsAwaitingPurchaseWithNoApproval(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	c := r.debitCard()
+	p, _ := r.awaiting(c, time.Hour)
+	if _, err := r.pool.Exec(ctx, `DELETE FROM approvals`); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := r.svc.Sweep(ctx); n != 0 {
+		t.Fatalf("swept %d before the time was up", n)
+	}
+	r.advance(approval.DefaultTTL + time.Minute)
+	if n, err := r.svc.Sweep(ctx); err != nil || n != 1 || r.state(p.ID) != PurchaseFailed {
+		t.Fatalf("%d %s %v", n, r.state(p.ID), err)
+	}
+	if st, _ := r.svc.Store.HoldStatus(ctx, p.HoldID); st != "released" {
+		t.Errorf("hold %s", st)
+	}
+}
+
+func TestRegisterFailsClosedWithoutAnAccountId(t *testing.T) {
+	r := newRig(t)
+	r.svc.MercuryAccount = "acct-ours"
+	noAcct := r.fake.AddAgentCard(BankCard{Last4: "1111"}) // Mercury gave no account id
+	if _, err := r.svc.Register(context.Background(), r.acct, noAcct.ID, KindAgentCard, GateLimit{}); err == nil {
+		t.Fatal("registered a card whose account Mercury did not say")
+	}
+}
+
+func TestMarkerHoldKeyHasNoCollision(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	a, err := r.svc.Store.MarkerHold(ctx, r.acct, "a:b", "c", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := r.svc.Store.MarkerHold(ctx, r.acct, "a", "b:c", time.Hour)
+	if err != nil || a == b {
+		t.Fatalf("two different (agent, key) pairs share a hold: %v %v", a, err)
+	}
+}
+
+func TestRunLogsUnknownCardAndSwept(t *testing.T) {
+	r := newRig(t)
+	r.fake.AddTxn(Txn{ID: "x", CardID: "not-ours", Cents: 1_00, At: r.now()})
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+	r.svc.Run(ctx, 20*time.Millisecond)
+	if !strings.Contains(r.logs.String(), "unknown_card=1") {
+		t.Errorf("the pass summary leaves out the unknown-card count:\n%s", r.logs.String())
 	}
 }
