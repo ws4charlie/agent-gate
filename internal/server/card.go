@@ -170,7 +170,7 @@ func (c *call) cardPurchase() {
 	row, created := card.Purchase{}, false
 	base := card.Purchase{AccountID: acct, AgentID: agent.ID, CardID: cd.ID, IdemKey: idem, Fingerprint: fp, AmountCents: cents,
 		Merchant: in.Merchant, Purpose: in.Purpose, TaskID: task, State: card.PurchaseReceived}
-	if p, err := cs.Store.PurchaseByIdem(c.ctx, acct, idem); err == nil {
+	if p, err := cs.Store.PurchaseByIdem(c.ctx, agent.ID, idem); err == nil {
 		row = p
 	} else if errors.Is(err, pgx.ErrNoRows) {
 		row, created, err = cs.Store.CreatePurchase(c.ctx, base, actor, map[string]any{"request_id": c.ev.RequestID,
@@ -195,6 +195,14 @@ func (c *call) cardPurchase() {
 			c.fail(cardRefusedStatus(row.Rule), StatusPolicyDenied, row.Rule, "this purchase was refused",
 				map[string]any{"type": "policy_denied", "rule": row.Rule, "purchase_id": row.ID, "request_id": c.ev.RequestID})
 			return
+		case row.State == card.PurchaseFailed:
+			c.fail(http.StatusConflict, audit.StatusDuplicate, "purchase_failed", "this purchase failed ("+row.Rule+"); send a new request with a new idempotency_key",
+				map[string]any{"purchase_id": row.ID, "rule": row.Rule})
+			return
+		case row.State == card.PurchaseExpired:
+			c.fail(http.StatusGone, audit.StatusDuplicate, "purchase_expired", "this purchase expired with no swipe; send a new request with a new idempotency_key",
+				map[string]any{"purchase_id": row.ID})
+			return
 		case row.State == card.PurchaseReceived:
 			c.fail(http.StatusConflict, audit.StatusDuplicate, "request_in_flight", "a request with this idempotency_key is being decided; retry shortly",
 				map[string]any{"purchase_id": row.ID})
@@ -216,6 +224,7 @@ func (c *call) cardPurchase() {
 		return np, nil
 	}
 
+	cd = cs.Fresh(c.ctx, cd)   // the status as Mercury has it, when the stored one is old
 	if cd.Status != "active" { // a frozen, cancelled or expired card is not spent from
 		_, _ = move(card.PurchaseRefused, card.Change{Rule: "card_not_active"}, map[string]any{"card_status": cd.Status})
 		c.fail(http.StatusForbidden, StatusPolicyDenied, "card_not_active", "the card is "+cd.Status,
@@ -235,7 +244,7 @@ func (c *call) cardPurchase() {
 	// marker hold: no money is reserved. It lives through the approval wait and
 	// the swipe window.
 	if row.HoldID == "" {
-		hid, err := cs.Store.MarkerHold(dctx, acct, idem, s.ApprovalTTL+cs.WindowFor()+time.Hour)
+		hid, err := cs.Store.MarkerHold(dctx, acct, agent.ID, idem, s.ApprovalTTL+cs.WindowFor()+time.Hour)
 		if err == nil {
 			err = cs.Store.SetHold(dctx, row.ID, hid)
 			row.HoldID = hid

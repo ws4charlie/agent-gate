@@ -22,10 +22,12 @@ Mercury 目前**只支持沙盒**（假钱）。卡这一侧默认关闭，需�
 每张卡，Gate 只存：Mercury 的卡 id、**后四位**、类型、谁发的、状态，以及读回来的 Mercury 限额。**绝不**存完整卡号、CVV 或有效期：Mercury 只通过单独的 reveal 接口给这些，Gate 从不调用。有一个测试会读取所有卡相关的表和日志，只要里面出现卡号、CVV 或有效期就失败。
 
 ```bash
-agentgate card issue --name "api credits" --account <gate account> --limit-usd 500 --period month
+agentgate card issue --name "api credits" --account <gate account> --idempotency-key <key> --limit-usd 500 --period month
 agentgate card register <mercury_card_id> --kind agent_card --account <gate account>
 agentgate card list
 ```
+
+幂等键必填：用同一个键再运行 `issue`，会返回第一次的卡，绝不会再发第二张。如果某次尝试没有收到回答，Gate 无法知道 Mercury 有没有发出卡，所以用该键重试会被拒绝：请到 Mercury 里找这张卡并 `register`，或者换一个新键。`register` 也会拒绝不在已配置 Mercury 账户上的卡。
 
 发卡只在 Mercury 基础 URL 是沙盒时才允许；要用生产环境，必须另行明确打开。持卡人用 `--user-id`（或 `$AG_MERCURY_CARD_USER`）指定；两者都没有时，Gate 用组织里唯一的用户，并且从不新建用户。
 
@@ -47,6 +49,8 @@ agentgate card list
 
 卡被使用的那一刻，由 **Mercury** 执行这张卡自己的限额和商户限制。Agent Card 的限额由真人设定，按日、周或月。Gate 看不到、也拦不住单笔刷卡。
 
+采购前，如果库里存的卡状态超过五分钟，Gate 会重新向 Mercury 读取。在这个窗口内、或 Mercury 连不上时发生的冻结，Gate 看不到；不过 Mercury 自己仍会拒绝这笔刷卡。
+
 Gate 可以给卡设自己的限额（`--gate-limit-usd` 加 `--gate-period`）。这是 **Gate 的一个策略数字**：它限制 Gate 在一个周期内对这张卡最多批准多少。它不是对刷卡的拦截。登记一张卡并设了 Gate 限额，不等于 Gate 能拦住每一笔刷卡。
 
 ### 3. 消费后：对账
@@ -56,8 +60,10 @@ Gate 可以给卡设自己的限额（`--gate-limit-usd` 加 `--gate-period`）�
 | 结果 | 含义 |
 |---|---|
 | `matched` | 这笔刷卡对上了一笔已批准的采购。预算占用按实际金额结清。 |
-| `unmatched` | Gate 从未批准过的刷卡。这是要警惕的信号：会记一条警告日志，`agentgate card unmatched` 可以列出。 |
+| `unmatched` | Gate 从未批准过的刷卡。这是要警惕的信号：会记一条警告日志，`agentgate card unmatched` 可以列出。Gate 从未登记过的卡上的刷卡也会记录，并有单独的警报和计数。 |
 | 采购仍为 `expected` | 还没刷。它最多等七天，之后变为 `expired`，预算里的预估额度归还。 |
+
+同一时间只有一个对账器在运行（数据库锁），已匹配的刷卡不会被改为对应另一笔采购。
 
 两笔金额相同的采购，会按先后顺序一对一匹配，商户名用来在并列时选择。窗口结束之后才出现的刷卡记为 `unmatched`，不算迟到的匹配。
 
@@ -72,7 +78,11 @@ agentgate serve --cards              # 或 AG_CARDS=true
 
 其他设置：`--card-base-url`（`AG_MERCURY_BASE_URL`，默认沙盒）、`--card-account`、`--card-reconcile`（`AG_CARD_RECONCILE`，默认 5 分钟）。不加 `--cards` 时，这些路由返回 404，其他一切不变。令牌从不写日志也不存储；Mercury 返回的错误在显示或记日志之前，只保留 HTTP 状态和错误码。
 
-每笔采购有一个金额为零的占位 hold，因为预算占用和审批都要挂在一个 hold 上。它不预留任何钱，也不改变余额。
+`--cards` 搭配非沙盒的基础 URL 时拒绝启动，除非设置 `AG_CARDS_PRODUCTION=true` 表明这是有意为之。
+
+每笔采购有一个金额为零的占位 hold，因为预算占用和审批都要挂在一个 hold 上。它和其他 hold 一样通过账本创建，不预留任何钱，也不改变余额。采购未结束时，账本自己的对账器不会动它，所以迟到的刷卡仍然会计入预算。
+
+采购不会永远等下去。审批被拒会让它变为 `refused`；审批过期，或审批在崩溃中丢失，会让它变为 `failed`；决定之前请求就消失的，五分钟后变为 `failed`。用同一个键再问，会得到对应的答复（`403`、`409`，采购过期且没有刷卡则是 `410`）。幂等键属于单个智能体：另一个智能体发同样的键，会得到它自己的决定。
 
 ## 沙盒能证明什么、不能证明什么
 
@@ -84,7 +94,9 @@ agentgate serve --cards              # 或 AG_CARDS=true
 | 读取账户的卡交易 | 可以读，但沙盒里没有卡交易 |
 | 真实刷卡，以及它的 webhook | **不能** |
 
-所以匹配器用 `Fake` 测试来证明：匹配上、未匹配的刷卡、还没刷的采购、两笔金额相同的采购。2026-12-01 当天，所用的沙盒令牌对发卡、读卡和列用户都返回 `403 tokenNotInScope`，因此发卡这一步还没有在沙盒里真正跑过：令牌需要先有卡权限。
+所以匹配器用 `Fake` 测试来证明：匹配上、未匹配的刷卡、还没刷的采购、同一时间只有一个对账器在运行（数据库锁），已匹配的刷卡不会被改为对应另一笔采购。
+
+两笔金额相同的采购。2026-12-01 当天，所用的沙盒令牌对发卡、读卡和列用户都返回 `403 tokenNotInScope`，因此发卡这一步还没有在沙盒里真正跑过：令牌需要先有卡权限。
 
 ## 一月实盘会验证什么
 
@@ -93,4 +105,5 @@ webhook 接收器不在本任务范围内。**一月，实盘**，用真实账�
 - 一笔真实的卡消费：Gate 发起时的消费前检查、Mercury 在刷卡时的限额，以及这笔刷卡对回采购和审计链；
 - 一笔没有经过 Gate 的刷卡，看 `unmatched` 警报会不会触发；
 - Mercury 对卡消费的真实交易形态（商户名、金额正负、状态变化），沙盒里产生不了；
-- 用 webhook 取代轮询。
+- 用 webhook 取代轮询；
+- 本版本不做的两件事：已经匹配的刷卡，如果 Mercury 之后修改了金额或将其冲正，不会重新检查；每次对账都会重读最近 30 天的交易，账户繁忙时成本会变高。

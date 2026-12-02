@@ -55,7 +55,7 @@ func NewMercury(cfg MercuryConfig) (*Mercury, error) {
 func (m *Mercury) IsSandbox() bool { return bank.IsSandbox(m.base) }
 
 func fromSDK(c *mercury.Card) BankCard {
-	b := BankCard{ID: c.ID, Last4: c.LastFour, Nickname: c.Nickname, Status: string(c.Status), AgentCard: c.IsAgentCard}
+	b := BankCard{ID: c.ID, AccountID: c.AccountID, Last4: c.LastFour, Nickname: c.Nickname, Status: string(c.Status), AgentCard: c.IsAgentCard}
 	// Only these fields are copied. The SDK's raw JSON is never kept.
 	if c.SpendLimit.Interval != "" || c.SpendLimit.AmountCents != 0 {
 		v := c.SpendLimit.AmountCents
@@ -104,23 +104,51 @@ func (m *Mercury) Get(ctx context.Context, id string) (BankCard, error) {
 	return fromSDK(c), nil
 }
 
-// redact keeps the SDK error's request and response dumps out of what callers
-// and logs see: for a card call they could hold card data. Callers get the HTTP
-// status and Mercury's error code (a short identifier such as tokenNotInScope),
-// nothing else of the body.
+// HTTPError is what a caller sees of a failed Mercury call: the HTTP status
+// and Mercury's error code (a short identifier such as tokenNotInScope), and
+// nothing else of the response.
+type HTTPError struct {
+	Status int
+	Code   string
+}
+
+func (e *HTTPError) Error() string {
+	if e.Code != "" {
+		return fmt.Sprintf("mercury: http %d %s", e.Status, e.Code)
+	}
+	return fmt.Sprintf("mercury: http %d", e.Status)
+}
+
+// Definitive reports whether Mercury refused the request (a 4xx other than
+// 408 and 429): it did not act on it, so asking again is safe.
+func (e *HTTPError) Definitive() bool {
+	return e.Status >= 400 && e.Status < 500 && e.Status != 408 && e.Status != 429
+}
+
+// redact reduces every error from the SDK to something that cannot carry card
+// data. An SDK error holds the request and response dumps, and a decode error
+// can quote the body, so anything that is not an HTTP status plus an error
+// code, a cancellation or a plain transport failure becomes a fixed message.
 func redact(err error) error {
+	var he *HTTPError
+	if errors.As(err, &he) {
+		return he
+	}
 	var ae *mercury.Error
 	if errors.As(err, &ae) {
-		if code := errorCode(ae.RawJSON()); code != "" {
-			return fmt.Errorf("mercury: http %d %s", ae.StatusCode, code)
-		}
-		return fmt.Errorf("mercury: http %d", ae.StatusCode)
+		return &HTTPError{Status: ae.StatusCode, Code: errorCode(ae.RawJSON())}
+	}
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return context.DeadlineExceeded
 	}
 	var ue *url.Error
-	if errors.As(err, &ue) {
-		return fmt.Errorf("mercury: %s %s: %v", ue.Op, ue.URL, ue.Err)
+	if errors.As(err, &ue) && ue.Timeout() {
+		return errors.New("mercury: request timed out")
 	}
-	return err
+	return errors.New("mercury: the request failed or the answer could not be read")
 }
 
 func (m *Mercury) Txns(ctx context.Context, since time.Time) ([]Txn, error) {

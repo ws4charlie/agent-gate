@@ -10,6 +10,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/ws4charlie/agent-gate/internal/ledger"
 )
 
 // PurchaseState is where a purchase Gate was asked to approve stands.
@@ -97,10 +99,13 @@ const (
 // Store keeps cards, purchases, swipes and their chains.
 type Store struct {
 	pool *pgxpool.Pool
+	led  *ledger.Postgres
 	now  func() time.Time
 }
 
-func NewStore(pool *pgxpool.Pool) *Store { return &Store{pool: pool, now: time.Now} }
+func NewStore(pool *pgxpool.Pool) *Store {
+	return &Store{pool: pool, led: ledger.New(pool), now: time.Now}
+}
 
 // SetClock replaces the clock (tests).
 func (s *Store) SetClock(f func() time.Time) { s.now = f }
@@ -211,7 +216,7 @@ func writePurchaseEvent(ctx context.Context, tx pgx.Tx, p Purchase, from, to Pur
 	return writeAudit(ctx, tx, "card:"+p.ID, p.AccountID, p.AgentID, "card_"+string(to), p.Rule, p.HoldID, at)
 }
 
-// CreatePurchase claims (account, idempotency key). A second call with the same
+// CreatePurchase claims (agent, idempotency key). A second call with the same
 // key inserts nothing and returns the stored row with created=false.
 func (s *Store) CreatePurchase(ctx context.Context, p Purchase, actor string, detail map[string]any) (Purchase, bool, error) {
 	p.ID, p.CreatedAt, p.UpdatedAt = "cp_"+uuid.NewString(), s.at(), s.at()
@@ -221,14 +226,14 @@ func (s *Store) CreatePurchase(ctx context.Context, p Purchase, actor string, de
 	}
 	defer tx.Rollback(ctx)
 	tag, err := tx.Exec(ctx, `INSERT INTO card_purchases (`+pCols+`) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
-		ON CONFLICT (account_id, idem_key) DO NOTHING`,
+		ON CONFLICT (agent_id, idem_key) DO NOTHING`,
 		p.ID, p.AccountID, p.AgentID, p.CardID, p.IdemKey, p.Fingerprint, p.AmountCents, p.Merchant, p.Purpose, p.TaskID, string(p.State), p.Rule,
 		p.HoldID, p.MatchedTxn, p.CreatedAt, p.UpdatedAt, p.ExpectedAt, p.ExpiresAt)
 	if err != nil {
 		return Purchase{}, false, err
 	}
 	if tag.RowsAffected() == 0 {
-		old, err := scanPurchase(tx.QueryRow(ctx, `SELECT `+pCols+` FROM card_purchases WHERE account_id=$1 AND idem_key=$2`, p.AccountID, p.IdemKey))
+		old, err := scanPurchase(tx.QueryRow(ctx, `SELECT `+pCols+` FROM card_purchases WHERE agent_id=$1 AND idem_key=$2`, p.AgentID, p.IdemKey))
 		return old, false, err
 	}
 	if err := writePurchaseEvent(ctx, tx, p, "", p.State, actor, js(detail), p.CreatedAt); err != nil {
@@ -237,8 +242,8 @@ func (s *Store) CreatePurchase(ctx context.Context, p Purchase, actor string, de
 	return p, true, tx.Commit(ctx)
 }
 
-func (s *Store) PurchaseByIdem(ctx context.Context, account, idem string) (Purchase, error) {
-	return scanPurchase(s.pool.QueryRow(ctx, `SELECT `+pCols+` FROM card_purchases WHERE account_id=$1 AND idem_key=$2`, account, idem))
+func (s *Store) PurchaseByIdem(ctx context.Context, agent, idem string) (Purchase, error) {
+	return scanPurchase(s.pool.QueryRow(ctx, `SELECT `+pCols+` FROM card_purchases WHERE agent_id=$1 AND idem_key=$2`, agent, idem))
 }
 
 func (s *Store) Purchase(ctx context.Context, id string) (Purchase, error) {
@@ -291,16 +296,12 @@ func (s *Store) PurchaseEvents(ctx context.Context, id string) ([]PurchaseEvent,
 }
 
 // MarkerHold makes the zero-amount hold a purchase hangs its budget charge and
-// its approval on (both tables point at a hold). No money is reserved and no
-// balance changes: the amount is 0. The ledger's own reconciler releases it
-// when it expires, as it does any hold.
-func (s *Store) MarkerHold(ctx context.Context, account, idem string, ttl time.Duration) (string, error) {
-	var id string
-	err := s.pool.QueryRow(ctx, `INSERT INTO holds (account_id, idem_key, kind, amount_nanos, expires_at)
-		VALUES ($1,$2,'payment',0,$3)
-		ON CONFLICT (account_id, idem_key) DO UPDATE SET idem_key=holds.idem_key RETURNING id`,
-		account, "card:"+idem, s.at().Add(ttl)).Scan(&id)
-	return id, err
+// its approval on (both tables point at a hold). It goes through the ledger, so
+// it has its hold entry and the ledger audit holds. No money is reserved. The
+// key carries the agent: two agents may use the same idempotency key.
+func (s *Store) MarkerHold(ctx context.Context, account, agent, idem string, ttl time.Duration) (string, error) {
+	h, err := s.led.ReserveMarker(ctx, account, "card:"+agent+":"+idem, ttl)
+	return h.ID, err
 }
 
 // ExtendHold lengthens a marker hold's life; it never shortens one.
@@ -446,6 +447,8 @@ func (s *Store) RecordSwipe(ctx context.Context, t Txn, result, purchaseID, acco
 		return false, err
 	case cur == result && curP == purchaseID:
 		return false, nil
+	case cur == ResultMatched:
+		return false, nil // a matched swipe is never overwritten, by another purchase or by "unmatched"
 	default:
 		if _, err := tx.Exec(ctx, `UPDATE card_swipes SET result=$2, purchase_id=$3, status=$4, updated_at=$5 WHERE txn_id=$1`, t.ID, result, purchaseID, t.Status, now); err != nil {
 			return false, err
@@ -505,4 +508,66 @@ func (s *Store) SwipeResult(ctx context.Context, txnID string) (string, error) {
 func (s *Store) SetHold(ctx context.Context, id, holdID string) error {
 	_, err := s.pool.Exec(ctx, `UPDATE card_purchases SET hold_id=$2 WHERE id=$1 AND hold_id=''`, id, holdID)
 	return err
+}
+
+// reconcileLock is the advisory-lock key of a reconciliation pass.
+const reconcileLock = "card:reconcile"
+
+// LockReconcile takes the lock that makes reconciliation passes take turns,
+// across processes too, and returns the function that gives it back. It holds
+// one connection until then.
+func (s *Store) LockReconcile(ctx context.Context) (func(), error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, reconcileLock); err != nil {
+		_ = tx.Rollback(context.WithoutCancel(ctx))
+		return nil, err
+	}
+	return func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }, nil
+}
+
+// InStates returns the purchases in any of the given states, oldest first.
+func (s *Store) InStates(ctx context.Context, states ...PurchaseState) ([]Purchase, error) {
+	names := make([]string, len(states))
+	for i, st := range states {
+		names[i] = string(st)
+	}
+	return s.queryPurchases(ctx, `SELECT `+pCols+` FROM card_purchases WHERE state = ANY($1) ORDER BY created_at, id`, names)
+}
+
+// ---- issue requests ----
+
+// StartIssue claims an issue idempotency key. created=false means the key was
+// used before: state is "done" (card is its card) or "started" (an attempt that
+// may or may not have created a card at Mercury).
+func (s *Store) StartIssue(ctx context.Context, key, account string) (state, cardID, acct string, created bool, err error) {
+	tag, err := s.pool.Exec(ctx, `INSERT INTO card_issue_requests (idem_key, account_id, state, created_at) VALUES ($1,$2,'started',$3) ON CONFLICT DO NOTHING`, key, account, s.at())
+	if err != nil {
+		return "", "", "", false, err
+	}
+	if tag.RowsAffected() == 1 {
+		return "started", "", account, true, nil
+	}
+	err = s.pool.QueryRow(ctx, `SELECT state, card_id, account_id FROM card_issue_requests WHERE idem_key=$1`, key).Scan(&state, &cardID, &acct)
+	return state, cardID, acct, false, err
+}
+
+func (s *Store) FinishIssue(ctx context.Context, key, cardID string) error {
+	_, err := s.pool.Exec(ctx, `UPDATE card_issue_requests SET state='done', card_id=$2 WHERE idem_key=$1`, key, cardID)
+	return err
+}
+
+// ForgetIssue frees a key whose attempt Mercury definitely refused.
+func (s *Store) ForgetIssue(ctx context.Context, key string) error {
+	_, err := s.pool.Exec(ctx, `DELETE FROM card_issue_requests WHERE idem_key=$1 AND state='started'`, key)
+	return err
+}
+
+// RefreshCard stores what Mercury says about a card now: status, last four,
+// limit as read back.
+func (s *Store) RefreshCard(ctx context.Context, id string, b BankCard) (Card, error) {
+	return scanCard(s.pool.QueryRow(ctx, `UPDATE cards SET status=$2, last4=$3, nickname=$4, mercury_limit_cents=$5, mercury_limit_interval=$6, updated_at=$7
+		WHERE id=$1 RETURNING `+cardCols, id, b.Status, b.Last4, b.Nickname, b.LimitCents, b.Interval, s.at()))
 }

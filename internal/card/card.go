@@ -61,10 +61,10 @@ type Card struct {
 
 // BankCard is Mercury's view of a card, as read back. It carries no number.
 type BankCard struct {
-	ID, Last4, Nickname, Status string
-	AgentCard                   bool
-	LimitCents                  *int64 // Mercury's own limit; nil when budgets govern the card
-	Interval                    string
+	ID, AccountID, Last4, Nickname, Status string
+	AgentCard                              bool
+	LimitCents                             *int64 // Mercury's own limit; nil when budgets govern the card
+	Interval                               string
 }
 
 // IssueReq asks Mercury for a virtual debit card.

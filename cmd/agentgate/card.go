@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/ws4charlie/agent-gate/internal/agents"
+	"github.com/ws4charlie/agent-gate/internal/approval"
 	"github.com/ws4charlie/agent-gate/internal/bank"
 	"github.com/ws4charlie/agent-gate/internal/card"
 	"github.com/ws4charlie/agent-gate/internal/ledger"
@@ -52,7 +53,17 @@ func newCardService(base, account string, pool *pgxpool.Pool, led *ledger.Postgr
 	if err != nil {
 		return nil, nil, fmt.Errorf("cards: %w (set AG_MERCURY_TOKEN and the Mercury account)", err)
 	}
-	return &card.Service{Env: cardEnv(base), Store: card.NewStore(pool), Rail: rail, Ledger: led, Charges: ag, Log: log}, rail, nil
+	return &card.Service{Env: cardEnv(base), Store: card.NewStore(pool), Rail: rail, Ledger: led, Charges: ag, Approvals: approval.NewStore(pool),
+		MercuryAccount: account, Log: log}, rail, nil
+}
+
+// cardsProductionGuard refuses the card side on a Mercury URL that is not the
+// sandbox, unless AG_CARDS_PRODUCTION=true says it is meant.
+func cardsProductionGuard(base string) error {
+	if bank.IsSandbox(base) || envBool("AG_CARDS_PRODUCTION") {
+		return nil
+	}
+	return fmt.Errorf("--cards: the Mercury base URL %q is not the sandbox; set AG_CARDS_PRODUCTION=true to run the card side on the live account on purpose", base)
 }
 
 func usdToCents(s string) (int64, error) {
@@ -68,7 +79,7 @@ func usdToCents(s string) (int64, error) {
 
 // cardCmd: card issue | register | list | purchases | unmatched | reconcile.
 func cardCmd(ctx context.Context, args []string, stdout io.Writer) error {
-	const subs = "issue --name N --account A [--limit-usd N --period day|week|month] | register <mercury_card_id> --kind agent_card|debit_virtual --account A | list | purchases | unmatched | reconcile"
+	const subs = "issue --name N --account A --idempotency-key K [--limit-usd N --period day|week|month] | register <mercury_card_id> --kind agent_card|debit_virtual --account A | list | purchases | unmatched | reconcile"
 	if len(args) == 0 {
 		return errors.New("card: need " + subs)
 	}
@@ -86,6 +97,7 @@ func cardCmd(ctx context.Context, args []string, stdout io.Writer) error {
 	}
 	c := newCommon("card " + sub)
 	acct := c.fs.String("account", "", "Gate account the card belongs to (issue, register)")
+	idem := c.fs.String("idempotency-key", "", "issue: a key you choose; running issue again with the same key never creates a second card")
 	name := c.fs.String("name", "", "card nickname (issue)")
 	limit := c.fs.String("limit-usd", "", "Mercury's own spend limit in dollars, set when the card is issued (issue)")
 	period := c.fs.String("period", "month", "the interval of that limit: day, week or month (issue)")
@@ -159,6 +171,9 @@ func cardCmd(ctx context.Context, args []string, stdout io.Writer) error {
 		if *name == "" {
 			return errors.New("card issue: --name is required")
 		}
+		if *idem == "" {
+			return errors.New("card issue: --idempotency-key is required, so that a retry cannot create a second card")
+		}
 		cents, err := usdToCents(*limit)
 		if err != nil {
 			return fmt.Errorf("card issue: --limit-usd: %w", err)
@@ -167,7 +182,7 @@ func cardCmd(ctx context.Context, args []string, stdout io.Writer) error {
 		if err != nil {
 			return err
 		}
-		k, err := svc.Issue(ctx, card.IssueIn{AccountID: *acct, Nickname: *name, UserID: uid, LimitCents: cents, Period: *period, Gate: gl})
+		k, err := svc.Issue(ctx, card.IssueIn{IdemKey: *idem, AccountID: *acct, Nickname: *name, UserID: uid, LimitCents: cents, Period: *period, Gate: gl})
 		if err != nil {
 			return err
 		}

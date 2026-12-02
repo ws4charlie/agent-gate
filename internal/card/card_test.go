@@ -9,13 +9,16 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/ws4charlie/agent-gate/internal/agents"
+	"github.com/ws4charlie/agent-gate/internal/approval"
 	"github.com/ws4charlie/agent-gate/internal/bank"
 	"github.com/ws4charlie/agent-gate/internal/db/dbtest"
 	"github.com/ws4charlie/agent-gate/internal/ledger"
@@ -119,7 +122,7 @@ func newRig(t *testing.T) *rig {
 	r.clock.Store(time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC).UnixNano())
 	st := NewStore(pool)
 	st.SetClock(r.now)
-	r.svc = &Service{Store: st, Rail: r.fake, Charges: ag, Ledger: led, Env: "sandbox", Now: r.now,
+	r.svc = &Service{Store: st, Rail: r.fake, Charges: ag, Ledger: led, Approvals: approval.NewStore(pool), Env: "sandbox", Now: r.now,
 		Log: slog.New(slog.NewTextHandler(r.logs, nil))}
 	return r
 }
@@ -135,7 +138,7 @@ func (r *rig) purchase(cardID string, cents int64, merchant string) Purchase {
 	r.t.Helper()
 	ctx := context.Background()
 	key := fmt.Sprintf("k%d", seq.Add(1))
-	hold, err := r.svc.Store.MarkerHold(ctx, r.acct, key, 8*24*time.Hour)
+	hold, err := r.svc.Store.MarkerHold(ctx, r.acct, r.agent.ID, key, 8*24*time.Hour)
 	if err != nil {
 		r.t.Fatal(err)
 	}
@@ -156,7 +159,7 @@ func (r *rig) purchase(cardID string, cents int64, merchant string) Purchase {
 
 func (r *rig) debitCard() Card {
 	r.t.Helper()
-	c, err := r.svc.Issue(context.Background(), IssueIn{AccountID: r.acct, Nickname: "t", UserID: "u", LimitCents: 100_00, Period: PeriodMonth})
+	c, err := r.svc.Issue(context.Background(), IssueIn{IdemKey: "k-" + uuid.NewString(), AccountID: r.acct, Nickname: "t", UserID: "u", LimitCents: 100_00, Period: PeriodMonth})
 	if err != nil {
 		r.t.Fatal(err)
 	}
@@ -244,8 +247,11 @@ func TestReconcileUnmatchedSwipe(t *testing.T) {
 	}
 	// a swipe on a card Gate does not know at all is unmatched too
 	r.fake.AddTxn(Txn{ID: "txn-2", CardID: "not-ours", Cents: 5_00, At: r.now()})
-	if rep := r.reconcile(); rep.Unmatched != 1 {
+	if rep := r.reconcile(); rep.UnknownCard != 1 || rep.Unmatched != 0 {
 		t.Errorf("unknown card: %+v", rep)
+	}
+	if !strings.Contains(r.logs.String(), "never registered") {
+		t.Error("a swipe on an unregistered card has its own alert")
 	}
 }
 
@@ -319,13 +325,13 @@ func TestChainsAreAppendOnly(t *testing.T) {
 func TestGateLimitIsCountedPerPeriod(t *testing.T) {
 	r := newRig(t)
 	ctx := context.Background()
-	c, err := r.svc.Issue(ctx, IssueIn{AccountID: r.acct, UserID: "u", Gate: GateLimit{Cents: 30_00, Period: PeriodDay}})
+	c, err := r.svc.Issue(ctx, IssueIn{IdemKey: "k-" + uuid.NewString(), AccountID: r.acct, UserID: "u", Gate: GateLimit{Cents: 30_00, Period: PeriodDay}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	r.purchase(c.ID, 20_00, "A")
 	// the next one would take the card past Gate's limit
-	hold, _ := r.svc.Store.MarkerHold(ctx, r.acct, "over", time.Hour)
+	hold, _ := r.svc.Store.MarkerHold(ctx, r.acct, r.agent.ID, "over", time.Hour)
 	p, _, err := r.svc.Store.CreatePurchase(ctx, Purchase{AccountID: r.acct, AgentID: r.agent.ID, CardID: c.ID, IdemKey: "over", Fingerprint: "o", AmountCents: 15_00,
 		Merchant: "B", State: PurchaseReceived, HoldID: hold}, "test", nil)
 	if err != nil {
@@ -349,7 +355,7 @@ func TestGateLimitIsCountedPerPeriod(t *testing.T) {
 func TestIssueRefusedOffSandbox(t *testing.T) {
 	r := newRig(t)
 	r.svc.Env = "production"
-	if _, err := r.svc.Issue(context.Background(), IssueIn{AccountID: r.acct, UserID: "u"}); !errors.Is(err, ErrNotSandbox) {
+	if _, err := r.svc.Issue(context.Background(), IssueIn{IdemKey: "k-" + uuid.NewString(), AccountID: r.acct, UserID: "u"}); !errors.Is(err, ErrNotSandbox) {
 		t.Fatalf("want ErrNotSandbox, got %v", err)
 	}
 	m, err := NewMercury(MercuryConfig{BaseURL: "https://api.mercury.com/api/v1/", AccountID: "a", Token: "t"})
@@ -454,7 +460,7 @@ func TestNoNumberCVVOrExpiryIsStoredOrLogged(t *testing.T) {
 	r.svc.Rail = m
 	ctx := context.Background()
 
-	c, err := r.svc.Issue(ctx, IssueIn{AccountID: r.acct, Nickname: "test", UserID: "u", LimitCents: 100_00, Period: PeriodMonth})
+	c, err := r.svc.Issue(ctx, IssueIn{IdemKey: "k-" + uuid.NewString(), AccountID: r.acct, Nickname: "test", UserID: "u", LimitCents: 100_00, Period: PeriodMonth})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -512,3 +518,263 @@ func TestNoNumberCVVOrExpiryIsStoredOrLogged(t *testing.T) {
 }
 
 func moneyOf(cents int64) money.Nanos { return money.Nanos(cents * 10_000_000) }
+
+func (r *rig) ledgerAudit() {
+	r.t.Helper()
+	if err := ledger.New(r.pool).Audit(context.Background()); err != nil {
+		r.t.Fatalf("ledger audit: %v", err)
+	}
+}
+
+// P1: the ledger's audit holds after a purchase, a match and an expiry.
+func TestLedgerAuditHoldsAfterCardPurchases(t *testing.T) {
+	r := newRig(t)
+	c := r.debitCard()
+	r.purchase(c.ID, 10_00, "A")
+	r.purchase(c.ID, 20_00, "B")
+	r.fake.AddTxn(Txn{CardID: c.ID, Cents: 10_00, Merchant: "A", At: r.now().Add(time.Minute)})
+	r.advance(time.Hour)
+	r.reconcile()
+	r.advance(DefaultWindow)
+	r.reconcile()
+	r.ledgerAudit()
+}
+
+// P1: two reconcilers at once, one purchase, two swipes of the same amount:
+// exactly one swipe is matched, the other is unmatched and alerts once.
+func TestConcurrentReconcileNeverDoubleMatches(t *testing.T) {
+	r := newRig(t)
+	c := r.debitCard()
+	p := r.purchase(c.ID, 10_00, "Vercel")
+	r.fake.AddTxn(Txn{ID: "s1", CardID: c.ID, Cents: 10_00, Merchant: "Vercel", At: r.now().Add(time.Minute)})
+	r.fake.AddTxn(Txn{ID: "s2", CardID: c.ID, Cents: 10_00, Merchant: "Vercel", At: r.now().Add(2 * time.Minute)})
+	r.advance(time.Hour)
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := r.svc.Reconcile(context.Background()); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	var matched, unmatched int
+	_ = r.pool.QueryRow(context.Background(), `SELECT count(*) FILTER (WHERE result='matched'), count(*) FILTER (WHERE result='unmatched') FROM card_swipes`).Scan(&matched, &unmatched)
+	if matched != 1 || unmatched != 1 {
+		t.Fatalf("matched %d, unmatched %d", matched, unmatched)
+	}
+	if got := strings.Count(r.logs.String(), "never approved"); got != 1 {
+		t.Errorf("the unmatched swipe alerted %d times", got)
+	}
+	var onP int
+	_ = r.pool.QueryRow(context.Background(), `SELECT count(*) FROM card_swipes WHERE purchase_id=$1`, p.ID).Scan(&onP)
+	if onP != 1 || r.state(p.ID) != PurchaseMatched {
+		t.Errorf("purchase has %d swipes, state %s", onP, r.state(p.ID))
+	}
+	r.ledgerAudit()
+}
+
+// ---- fix1 ----
+
+// P2: the ledger's own reconciler leaves the marker hold of a purchase that
+// has not ended alone, so a late swipe is still counted in the budget.
+func TestLedgerReconcilerLeavesOpenPurchaseHoldsAlone(t *testing.T) {
+	r := newRig(t)
+	c := r.debitCard()
+	p := r.purchase(c.ID, 10_00, "A")
+	led := ledger.New(r.pool)
+	if _, err := led.Reconcile(context.Background(), nil, time.Now().Add(365*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	var st string
+	_ = r.pool.QueryRow(context.Background(), `SELECT status FROM holds WHERE id=$1`, p.HoldID).Scan(&st)
+	if st != "active" || r.budgetSpent() != int64(moneyOf(10_00)) {
+		t.Fatalf("hold %s, budget %d: the swipe may still come", st, r.budgetSpent())
+	}
+	r.advance(DefaultWindow + time.Hour)
+	r.reconcile() // the purchase expires and frees its own hold
+	if r.state(p.ID) != PurchaseExpired {
+		t.Fatal(r.state(p.ID))
+	}
+	_ = r.pool.QueryRow(context.Background(), `SELECT status FROM holds WHERE id=$1`, p.HoldID).Scan(&st)
+	if st != "released" {
+		t.Errorf("hold %s", st)
+	}
+	r.ledgerAudit()
+}
+
+// awaiting makes a purchase that waits for a Gate approver, with its approval.
+func (r *rig) awaiting(c Card, ttl time.Duration) (Purchase, approval.Approval) {
+	r.t.Helper()
+	ctx := context.Background()
+	key := fmt.Sprintf("w%d", seq.Add(1))
+	hold, err := r.svc.Store.MarkerHold(ctx, r.acct, r.agent.ID, key, time.Hour)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	p, _, err := r.svc.Store.CreatePurchase(ctx, Purchase{AccountID: r.acct, AgentID: r.agent.ID, CardID: c.ID, IdemKey: key, Fingerprint: key,
+		AmountCents: 60_00, Merchant: "A", State: PurchaseReceived, HoldID: hold}, "test", nil)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	if p, _, err = r.svc.Store.Transition(ctx, p.ID, PurchaseAwaitingApproval, "test", nil, Change{}, nil); err != nil {
+		r.t.Fatal(err)
+	}
+	a, _, err := approval.NewStore(r.pool).Create(ctx, approval.Approval{AgentID: r.agent.ID, AccountID: r.acct, IdemKey: key, RequestID: "r", Kind: "payment",
+		Fingerprint: key, HoldID: hold}, ttl)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return p, a
+}
+
+func TestSweepFinishesPurchasesThatCannotMoveOn(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	c := r.debitCard()
+	q := &approval.Queue{Store: approval.NewStore(r.pool), Ledger: ledger.New(r.pool)}
+
+	denied, a := r.awaiting(c, time.Hour)
+	if _, err := q.Deny(ctx, a.ID, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	expired, _ := r.awaiting(c, -48*time.Hour) // already past its time (the rig clock is not the wall clock)
+	consumed, a3 := r.awaiting(c, time.Hour)
+	if _, err := q.Allow(ctx, a3.ID, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := q.Store.Consume(ctx, a3.ID); err != nil || !ok { // a crash right after this
+		t.Fatal(ok, err)
+	}
+	waiting, _ := r.awaiting(c, time.Hour) // a person has not decided: stays
+	// a received purchase whose request is gone
+	rkey := "orphan"
+	orphan, _, err := r.svc.Store.CreatePurchase(ctx, Purchase{AccountID: r.acct, AgentID: r.agent.ID, CardID: c.ID, IdemKey: rkey, Fingerprint: rkey,
+		AmountCents: 1_00, Merchant: "A", State: PurchaseReceived}, "test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := r.svc.Sweep(ctx); err != nil || n != 2 { // the denied and the expired approval so far
+		t.Fatalf("swept %d %v", n, err)
+	}
+	if r.state(expired.ID) != PurchaseFailed || r.state(waiting.ID) != PurchaseAwaitingApproval || r.state(consumed.ID) != PurchaseAwaitingApproval {
+		t.Fatalf("%s %s %s", r.state(expired.ID), r.state(waiting.ID), r.state(consumed.ID))
+	}
+	r.advance(ReceivedTTL + time.Minute)
+	if _, err := r.svc.Sweep(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]PurchaseState{denied.ID: PurchaseRefused, expired.ID: PurchaseFailed, consumed.ID: PurchaseFailed,
+		orphan.ID: PurchaseFailed, waiting.ID: PurchaseAwaitingApproval} {
+		if got := r.state(id); got != want {
+			t.Errorf("%s: %s, want %s", id, got, want)
+		}
+	}
+	r.ledgerAudit()
+}
+
+func TestIssueIsIdempotent(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	in := IssueIn{IdemKey: "once", AccountID: r.acct, UserID: "u", Nickname: "n"}
+	a, err := r.svc.Issue(ctx, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := r.svc.Issue(ctx, in) // the retry
+	if err != nil || b.ID != a.ID {
+		t.Fatalf("retry: %v %+v", err, b)
+	}
+	if cs, _ := r.svc.Store.Cards(ctx); len(cs) != 1 {
+		t.Fatalf("%d cards", len(cs))
+	}
+	if _, err := r.svc.Issue(ctx, IssueIn{AccountID: r.acct, UserID: "u"}); err == nil {
+		t.Error("issue without a key")
+	}
+	// Mercury refused (a 4xx): the key is free again.
+	r.fake.IssueErr = &HTTPError{Status: 403, Code: "tokenNotInScope"}
+	if _, err := r.svc.Issue(ctx, IssueIn{IdemKey: "refused", AccountID: r.acct, UserID: "u"}); err == nil {
+		t.Fatal("expected the refusal")
+	}
+	r.fake.IssueErr = nil
+	if _, err := r.svc.Issue(ctx, IssueIn{IdemKey: "refused", AccountID: r.acct, UserID: "u"}); err != nil {
+		t.Errorf("the key of a definite refusal can be used again: %v", err)
+	}
+	// A lost answer: the card may exist at Mercury, so a retry is refused.
+	r.fake.IssueErr = errors.New("timeout")
+	_, _ = r.svc.Issue(ctx, IssueIn{IdemKey: "lost", AccountID: r.acct, UserID: "u"})
+	r.fake.IssueErr = nil
+	if _, err := r.svc.Issue(ctx, IssueIn{IdemKey: "lost", AccountID: r.acct, UserID: "u"}); err == nil {
+		t.Error("a retry after a lost answer must not create a second card")
+	}
+	if cs, _ := r.svc.Store.Cards(ctx); len(cs) != 2 {
+		t.Fatalf("%d cards", len(cs))
+	}
+}
+
+func TestRegisterRefusesAnotherMercuryAccount(t *testing.T) {
+	r := newRig(t)
+	r.svc.MercuryAccount = "acct-ours"
+	other := r.fake.AddAgentCard(BankCard{AccountID: "acct-other", Last4: "1234"})
+	if _, err := r.svc.Register(context.Background(), r.acct, other.ID, KindAgentCard, GateLimit{}); err == nil {
+		t.Fatal("a card on another Mercury account was registered")
+	}
+	ours := r.fake.AddAgentCard(BankCard{AccountID: "acct-ours", Last4: "5678"})
+	if _, err := r.svc.Register(context.Background(), r.acct, ours.ID, KindAgentCard, GateLimit{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFreshReadsMercuryWhenTheStoredStatusIsOld(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	c := r.debitCard()
+	r.fake.SetStatus(c.ID, "frozen")
+	if got := r.svc.Fresh(ctx, c); got.Status != "active" {
+		t.Fatalf("a fresh card is not re-read: %s", got.Status)
+	}
+	r.advance(10 * time.Minute)
+	if got := r.svc.Fresh(ctx, c); got.Status != "frozen" {
+		t.Fatalf("stale: %s", got.Status)
+	}
+	if stored, _ := r.svc.Store.Card(ctx, c.ID); stored.Status != "frozen" {
+		t.Errorf("stored %s", stored.Status)
+	}
+}
+
+// P2: no error from the SDK carries card data, whatever shape it has.
+func TestMercuryErrorsCarryNoBodyData(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "garbled"): // 200 with a body that is not a card
+			_, _ = w.Write([]byte(`{"id": ` + testPAN + ` "cvc":"` + testCVC + `"`))
+		case strings.Contains(r.URL.Path, "teapot"):
+			w.WriteHeader(http.StatusTeapot)
+			_, _ = w.Write([]byte(`{"errors":{"errorCode":"tooMuch","message":"card ` + testPAN + `"}}`))
+		default:
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("<html>" + testPAN + "</html>"))
+		}
+	}))
+	defer srv.Close()
+	m, err := NewMercury(MercuryConfig{BaseURL: srv.URL, AccountID: "a", Token: "t"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"garbled", "teapot", "other"} {
+		_, err := m.Get(context.Background(), id)
+		if err == nil {
+			t.Fatalf("%s: no error", id)
+		}
+		if strings.Contains(err.Error(), testPAN) || strings.Contains(err.Error(), testCVC) {
+			t.Errorf("%s: %v", id, err)
+		}
+	}
+	var he *HTTPError
+	_, err = m.Get(context.Background(), "teapot")
+	if !errors.As(err, &he) || he.Status != 418 || he.Code != "tooMuch" {
+		t.Errorf("status and code are kept: %v", err)
+	}
+}

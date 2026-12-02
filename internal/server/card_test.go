@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/google/uuid"
 	"net/http"
 	"testing"
 	"time"
@@ -33,7 +34,7 @@ func newCardEnv(t *testing.T) *cardEnv {
 	c.env = newEnv(t, 1000*usd, func(s *server.Server) {
 		s.Agents = agents.NewStore(s.Pool)
 		s.Approvals = &approval.Queue{Store: approval.NewStore(s.Pool), Ledger: s.Ledger}
-		c.svc = &card.Service{Env: "sandbox", Store: card.NewStore(s.Pool), Rail: c.fake, Ledger: s.Ledger.(*ledger.Postgres), Charges: s.Agents}
+		c.svc = &card.Service{Env: "sandbox", Store: card.NewStore(s.Pool), Rail: c.fake, Ledger: s.Ledger.(*ledger.Postgres), Charges: s.Agents, Approvals: s.Approvals.Store}
 		s.Cards = c.svc
 	})
 	c.setScope(func(sc *policy.Scope) {
@@ -41,7 +42,7 @@ func newCardEnv(t *testing.T) *cardEnv {
 		sc.DailyBudget, sc.ApprovalThreshold = policy.Limit(100*usd), policy.Limit(50*usd)
 	})
 	var err error
-	c.card, err = c.svc.Issue(context.Background(), card.IssueIn{AccountID: c.acct, UserID: "u", Nickname: "buyer", Gate: card.GateLimit{Cents: 120_00, Period: card.PeriodDay}})
+	c.card, err = c.svc.Issue(context.Background(), card.IssueIn{IdemKey: "k-" + uuid.NewString(), AccountID: c.acct, UserID: "u", Nickname: "buyer", Gate: card.GateLimit{Cents: 120_00, Period: card.PeriodDay}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -267,5 +268,109 @@ func TestCardPurchaseThenSwipeIsMatched(t *testing.T) {
 	}
 	if c.purchase(id).State != card.PurchaseMatched {
 		t.Fatal("not matched")
+	}
+}
+
+// P1: the ledger's own audit (I1 to I3) must hold after card purchases: a
+// marker hold has the hold entry every hold has.
+func (c *cardEnv) ledgerAudit() {
+	c.t.Helper()
+	if err := c.led.Audit(context.Background()); err != nil {
+		c.t.Fatalf("ledger audit: %v", err)
+	}
+}
+
+func TestCardLedgerAuditHolds(t *testing.T) {
+	c := newCardEnv(t)
+	c.buy(c.card.ID, "40", "OpenAI", "a")
+	c.buy(c.card.ID, "30", "Nobody", "b") // refused: its marker hold is released
+	_, m := c.buy(c.card.ID, "60", "OpenAI", "big")
+	_, _ = c.srv.Approvals.Deny(context.Background(), m["approval_id"].(string), "alice")
+	c.fake.AddTxn(card.Txn{CardID: c.card.ID, Cents: 40_00, Merchant: "OpenAI", At: time.Now().Add(time.Minute)})
+	if _, err := c.svc.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	c.ledgerAudit()
+}
+
+// P1: an idempotency key belongs to one agent. A second agent in the same
+// account that sends the first one's key gets its own decision.
+func TestCardIdempotencyKeyIsPerAgent(t *testing.T) {
+	c := newCardEnv(t)
+	if code, m := c.buy(c.card.ID, "10", "OpenAI", "shared"); code != http.StatusOK {
+		t.Fatalf("%d %v", code, m)
+	}
+	sc := policy.DefaultScope()
+	sc.Tools, sc.Payees = []string{server.CardTool}, []string{"Vercel"} // B may not buy from OpenAI
+	sc.Stamp()
+	secret, _, err := c.srv.Agents.Create(context.Background(), c.acct, "agent-b", sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := fmt.Sprintf(`{"card_id":%q,"amount_usd":"10","merchant":"OpenAI","purpose":"api credits","idempotency_key":"shared"}`, c.card.ID)
+	resp, raw := c.do("/v1/card/purchases", body, map[string]string{"Authorization": "Bearer " + secret})
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("agent B got %d %s: it must be decided on its own scope, not handed A's purchase", resp.StatusCode, raw)
+	}
+	var n int
+	_ = c.pool.QueryRow(context.Background(), `SELECT count(DISTINCT agent_id) FROM card_purchases WHERE idem_key='shared'`).Scan(&n)
+	if n != 2 {
+		t.Fatalf("%d agents have a purchase under the key, want 2", n)
+	}
+	c.ledgerAudit()
+}
+
+// P2: a replay of a purchase that failed or expired says so, never 200.
+func TestCardReplayOfFailedOrExpiredPurchase(t *testing.T) {
+	c := newCardEnv(t)
+	_, m := c.buy(c.card.ID, "60", "OpenAI", "big")
+	// the approval is denied; the sweep fails the purchase; asking again says so
+	if _, err := c.srv.Approvals.Deny(context.Background(), m["approval_id"].(string), "alice"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.svc.Sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := c.buy(c.card.ID, "60", "OpenAI", "big"); code != http.StatusForbidden {
+		t.Fatalf("denied: %d", code)
+	}
+	// an allowed purchase that expires
+	_, m = c.buy(c.card.ID, "10", "OpenAI", "e")
+	if _, err := c.pool.Exec(context.Background(), `UPDATE card_purchases SET expires_at = now() - interval '1 minute' WHERE id=$1`, m["purchase_id"]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.svc.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := c.buy(c.card.ID, "10", "OpenAI", "e"); code != http.StatusGone {
+		t.Fatalf("expired: %d", code)
+	}
+	// a failed one
+	_, m = c.buy(c.card.ID, "60", "OpenAI", "f")
+	_, _ = c.pool.Exec(context.Background(), `UPDATE card_purchases SET updated_at = now() - interval '1 hour' WHERE idem_key='f'`)
+	_, _ = c.pool.Exec(context.Background(), `UPDATE approvals SET expires_at = now() - interval '1 minute' WHERE idem_key='f'`)
+	_ = m
+	if _, err := c.svc.Sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := c.buy(c.card.ID, "60", "OpenAI", "f"); code != http.StatusConflict {
+		t.Fatalf("failed: %d", code)
+	}
+	c.ledgerAudit()
+}
+
+// P2: a card frozen at Mercury is seen before the purchase once the stored
+// status is old.
+func TestCardPurchaseRefreshesAStaleStatus(t *testing.T) {
+	c := newCardEnv(t)
+	c.fake.SetStatus(c.card.ID, "frozen")
+	if code, _ := c.buy(c.card.ID, "5", "OpenAI", "x1"); code != http.StatusOK {
+		t.Fatalf("a fresh stored status is used: %d", code)
+	}
+	if _, err := c.pool.Exec(context.Background(), `UPDATE cards SET updated_at = now() - interval '1 hour'`); err != nil {
+		t.Fatal(err)
+	}
+	if code, m := c.buy(c.card.ID, "5", "OpenAI", "x2"); code != http.StatusForbidden {
+		t.Fatalf("%d %v", code, m)
 	}
 }

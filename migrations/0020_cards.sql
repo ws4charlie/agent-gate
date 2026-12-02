@@ -41,14 +41,14 @@ CREATE TABLE card_purchases (
     -- expired: no swipe within the window. refused / failed: never allowed.
     state         text NOT NULL CHECK (state IN ('received','refused','awaiting_gate_approval','expected','matched','expired','failed')),
     rule          text NOT NULL DEFAULT '',
-    -- a zero-amount marker hold: no money is reserved, it is the key the budget charge and the approval hang on
+    -- a zero-amount marker hold (ledger.ReserveMarker): no money is reserved, it is the key the budget charge and the approval hang on
     hold_id       text NOT NULL DEFAULT '',
     matched_txn   text NOT NULL DEFAULT '',
     created_at    timestamptz NOT NULL,
     updated_at    timestamptz NOT NULL,
     expected_at   timestamptz,                -- when it became expected
     expires_at    timestamptz,                -- end of the swipe window
-    UNIQUE (account_id, idem_key)
+    UNIQUE (agent_id, idem_key)   -- a key belongs to one agent, as an approval's does
 );
 CREATE INDEX card_purchases_open ON card_purchases (card_id, state) WHERE state = 'expected';
 
@@ -104,3 +104,13 @@ CREATE TRIGGER card_swipe_events_no_update_delete BEFORE UPDATE OR DELETE ON car
     FOR EACH ROW EXECUTE FUNCTION card_chain_append_only();
 CREATE TRIGGER card_swipe_events_no_truncate BEFORE TRUNCATE ON card_swipe_events
     FOR EACH STATEMENT EXECUTE FUNCTION card_chain_append_only();
+
+-- One row per `card issue --idempotency-key`: the key is written before Mercury is
+-- asked, so a retry after a lost answer cannot create a second card.
+CREATE TABLE card_issue_requests (
+    idem_key   text PRIMARY KEY,
+    account_id text NOT NULL,
+    state      text NOT NULL CHECK (state IN ('started','done')),
+    card_id    text NOT NULL DEFAULT '',
+    created_at timestamptz NOT NULL
+);

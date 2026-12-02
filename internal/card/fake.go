@@ -89,3 +89,12 @@ func (f *Fake) Txns(_ context.Context, since time.Time) ([]Txn, error) {
 	sort.SliceStable(out, func(i, j int) bool { return out[i].At.Before(out[j].At) })
 	return out, nil
 }
+
+// SetStatus is Mercury freezing, cancelling or reactivating a card.
+func (f *Fake) SetStatus(id, status string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c := f.cards[id]
+	c.Status = status
+	f.cards[id] = c
+}
