@@ -64,15 +64,26 @@ wire 不可能出现的状态：从 `settled` 到 `returned`（到达 `returned`
 
 RTP 就是 `method: "rtp"` 的付款：工具 `mercury/rtp`，网络 `rtp`，有自己的登记项，收款方白名单、预算和审批规则与其他方式相同。它不需要 `purpose`。它与 wire 共用同一条流程，但不共用同一套假设：它即时到账、不可撤销，所以 Gate 用最严的方式解读它的状态。
 
-**它需要什么。** 付款账户必须是 Mercury 合作银行（Column N.A.）提供的、能发 RTP 的账户：Mercury 在账户上用 `canSendRealTimePayments` 报告。收款方的银行也必须支持 RTP 或 FedNow。Gate 在启动时读取这个标志（日志写 `mercury rtp eligibility`），之后答案超过十分钟就重新读取。标志为 false 时，`rtp` 仍然登记在册，但请求会被 `403 rtp_not_eligible` 拒绝：不冻结资金，也不调用 Mercury。标志暂时读不到时，返回 `503 rtp_eligibility_unknown`。如果 Mercury 以 4xx 拒绝请求（例如收款方银行两者都不支持），付款以规则 `rtp_refused` 结束为 `failed`。
+**它需要什么。** 付款账户必须是 Mercury 合作银行（Column N.A.）提供的、能发 RTP 的账户：Mercury 在账户上用 `canSendRealTimePayments` 报告。收款方的银行也必须支持 RTP 或 FedNow。Gate 在启动时读取这个标志（日志写 `mercury rtp eligibility`），之后答案超过十分钟就重新读取。如果刷新不了，上一次的答案最多再用一小时，之后这个标志算作未知。标志为 false 时，`rtp` 仍然登记在册，但请求会被 `403 rtp_not_eligible` 拒绝：不冻结资金，也不调用 Mercury。标志未知时，返回 `503 rtp_eligibility_unknown`。已批准的 RTP 在提交之前会再检查一次资格；如果账户已经失去资格，付款以规则 `rtp_not_eligible` 结束为 `failed`。如果 Mercury 以 4xx 拒绝请求（例如收款方银行两者都不支持），付款以规则 `rtp_refused` 结束为 `failed`。
 
-**超时规则。** 对 Mercury 的请求超时或得到任何不明确的答复（5xx、连接中断），绝不当成“没付”，也绝不改用别的方式（包括 ACH）。付款继续冻结，并显示为“未确认”（`agentgate bank show` 会写明）。下一次轮询时，Gate 先问 Mercury 第一个请求有没有到。到了，付款就从那里继续。Mercury 没有，Gate 用同一个幂等键把同一个请求再发一次，所以 Mercury 不会收两次。查询本身失败，付款继续冻结，下一次轮询再问。在弄清楚之前不会发出任何新请求。
+**超时规则。** 对 Mercury 的请求如果没有得到明确答复（超时、5xx、连接中断、进程崩溃），绝不当成“没付”，也绝不改用别的方式（包括 ACH）。每个 RTP 请求都把它的幂等键（`ag-<付款 id>`）放在外部备注里，Mercury 在查询时会原样返回。请求发出之前，付款先被标为“未确认”并提交，所以崩溃也丢不了这个标记；只有得到明确答复，或者在银行那边找到了这个请求，标记才会清除。标记存在时，`agentgate bank show` 会写明，资金继续冻结。下一次轮询，Gate 按这个标记向 Mercury 查请求：
+
+- **找到：** 恰好一个请求带这个标记，付款从那里继续。
+- **没找到：** Gate 用同一个幂等键、同一种方式把同一个请求再发一次，所以 Mercury 不会收两次。
+- **拿不准：** 方式、收款方、金额都相同但没有标记的请求，绝不会被当成自己的。有两个请求带这个标记、或者查询本身失败，也不去猜。付款继续冻结，什么都不发。遇到相似但没标记的请求和两个匹配时会发出警报；查询失败则在下一次轮询再试。
+- **不明确之后被拒：** 如果 Mercury 以 4xx 拒绝重发的请求，第一个请求可能已经在那里，所以付款不会被记为失败。它继续冻结并发出警报。只有第一次、干净的尝试被拒，付款才以 `failed` 结束。
+- **太久：** 未确认超过 15 分钟的付款会发出警报。
+
+同一时刻只有一个发送方提交某笔付款的请求，所以创建它的请求和轮询器不会同时发送。两笔付款永远不会共用同一个 Mercury 请求。
 
 **状态。** 到 `sent` 之前与 wire 相同：发出前失败，结果是 `failed`。之后：
 
-- `sent` 和 `settled` 是终态。没有退回窗口，`settled` 之后不再观察，`simulate-return` 会被拒绝。
-- 如果 Mercury 在付款发出之后报告它失败、被冲回、被拦截或被取消，Gate 不退款，也不改变状态。它只发出一次警报：日志写 `ALARM`，付款链多一条备注，审计记录为 `bank_alarm`，付款的规则变为 `rtp_alarm`。由人到银行核对。
-- RTP 不可能出现的状态：`returned`，以及 `settled` 之后的任何变化。
+- `sent` 和 `settled` 是终态：没有退回窗口，`simulate-return` 会被拒绝。
+- 如果 Mercury 在付款发出之后报告它失败、被冲回、被拦截或被取消，或者报告它的请求被拒绝或取消，Gate 不退款、不改变状态，也不把它记为失败。它只发出一次警报：日志写 `ALARM`，付款链多一条备注，审计记录为 `bank_alarm`，付款的警报列写明原因（`agentgate bank list` 和 `show` 会显示）。由人到银行核对。
+- 已入账的 RTP 还会被继续观察 24 小时，只为警报。已发出且已有警报的付款，过了这个窗口就不再轮询。
+- RTP 不可能出现的状态：`returned`。
+
+**警报只改变这个标志。** 警报的代码有：`after_sent`、`request_rejected_after_sent`、`request_cancelled_after_sent`、`unmatched_candidate`、`ambiguous_lookup`、`unconfirmed_timeout` 和 `rejected_after_unclear`。
 
 **沙盒可能不支持 RTP。** Mercury 的文档没有承诺 RTP 能在沙盒里走完。如果不能，规则和状态映射由自动化测试覆盖，实盘开户后再验。
 

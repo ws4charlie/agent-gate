@@ -69,14 +69,22 @@ func TestMercuryRTPBodyAndEligibilityAndLookup(t *testing.T) {
 				_, _ = w.Write([]byte(`{"id":"acct-1","canSendRealTimePayments":false}`))
 			}
 		case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/request-send-money"):
-			if r.URL.Query().Get("start_after") != "" {
-				_, _ = w.Write([]byte(`{"requests":[]}`)) // the end of the list
-				return
+			// three pages: the list is walked to its end, in whatever order it comes
+			switch r.URL.Query().Get("start_after") {
+			case "":
+				_, _ = w.Write([]byte(`{"requests":[
+				 {"requestId":"p1a","accountId":"acct-1","amount":5.00,"createdAt":"2099-01-01T00:00:00Z","paymentMethod":"realTimePayment","recipientId":"rcpt","status":"pendingApproval","reviews":[],"memo":"ag-other-payment"},
+				 {"requestId":"p1b","accountId":"acct-1","amount":5.00,"createdAt":"2020-01-01T00:00:00Z","paymentMethod":"realTimePayment","recipientId":"rcpt","status":"approved","reviews":[],"memo":"ag-mine"}]}`))
+			case "p1b":
+				_, _ = w.Write([]byte(`{"requests":[
+				 {"requestId":"p2a","accountId":"acct-1","amount":5.00,"createdAt":"2099-01-01T00:00:00Z","paymentMethod":"ach","recipientId":"rcpt","status":"pendingApproval","reviews":[],"memo":"ag-mine"},
+				 {"requestId":"p2b","accountId":"acct-1","amount":5.00,"createdAt":"2099-01-01T00:00:00Z","paymentMethod":"realTimePayment","recipientId":"rcpt","status":"pendingApproval","reviews":[]}]}`))
+			case "p2b":
+				_, _ = w.Write([]byte(`{"requests":[
+				 {"requestId":"mine","accountId":"acct-1","amount":5.00,"createdAt":"2099-01-01T00:00:00Z","paymentMethod":"realTimePayment","recipientId":"rcpt","status":"pendingApproval","reviews":[],"memo":"ag-mine"}]}`))
+			default:
+				_, _ = w.Write([]byte(`{"requests":[]}`))
 			}
-			_, _ = w.Write([]byte(`{"requests":[
-			 {"requestId":"old","accountId":"acct-1","amount":5.00,"createdAt":"2020-01-01T00:00:00Z","paymentMethod":"realTimePayment","recipientId":"rcpt","status":"approved","reviews":[]},
-			 {"requestId":"ach","accountId":"acct-1","amount":5.00,"createdAt":"2099-01-01T00:00:00Z","paymentMethod":"ach","recipientId":"rcpt","status":"pendingApproval","reviews":[]},
-			 {"requestId":"mine","accountId":"acct-1","amount":5.00,"createdAt":"2099-01-01T00:00:00Z","paymentMethod":"realTimePayment","recipientId":"rcpt","status":"pendingApproval","reviews":[]}]}`))
 		default:
 			w.WriteHeader(404)
 			_, _ = w.Write([]byte(`{"errors":{}}`))
@@ -124,12 +132,79 @@ func TestMercuryRTPBodyAndEligibilityAndLookup(t *testing.T) {
 		t.Fatalf("unknown must be an error: %v %v", ok, err)
 	}
 
-	// lookup: only the matching method, recipient, amount, and not older than the payment
-	got, err := m.FindRequest(ctx, SendReq{Method: MethodRTP, RecipientID: "rcpt", Cents: 500}, time.Now())
-	if err != nil || got == nil || got.ID != "mine" {
+	// lookup: the list is walked page by page; only the request tagged "ag-mine" is adopted. The
+	// same amount to the same recipient under another payment's tag, or by another method, or
+	// filed before the payment, is nothing; an untagged look-alike is reported, never adopted.
+	got, err := m.FindRequest(ctx, SendReq{Method: MethodRTP, RecipientID: "rcpt", Cents: 500, ExternalMemo: "ag-mine"}, time.Now())
+	if err != nil || got.Exact == nil || got.Exact.ID != "mine" || got.Exact.Tag != "ag-mine" {
 		t.Fatalf("%+v %v", got, err)
 	}
-	if got, err := m.FindRequest(ctx, SendReq{Method: MethodRTP, RecipientID: "rcpt", Cents: 501}, time.Now()); got != nil || err != nil {
+	if len(got.Unmatched) != 1 || got.Unmatched[0].ID != "p2b" {
+		t.Fatalf("unmatched %+v, want only the untagged look-alike", got.Unmatched)
+	}
+	got, err = m.FindRequest(ctx, SendReq{Method: MethodRTP, RecipientID: "rcpt", Cents: 500, ExternalMemo: "ag-none"}, time.Now())
+	if err != nil || got.Exact != nil || len(got.Unmatched) != 1 {
+		t.Fatalf("no tag of ours: %+v %v", got, err)
+	}
+	if got, err = m.FindRequest(ctx, SendReq{Method: MethodRTP, RecipientID: "rcpt", Cents: 501, ExternalMemo: "ag-mine"}, time.Now()); got.Exact != nil || len(got.Unmatched) != 0 || err != nil {
 		t.Fatalf("other amount: %+v %v", got, err)
+	}
+}
+
+// Eligibility: a stale answer is kept for an hour at most, then it is unknown; and the lock is
+// not held while the network is asked.
+func TestMercuryEligibilityStaleLimitAndNoLockAcrossNetwork(t *testing.T) {
+	gate := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	var hold atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hold.Load() {
+			entered <- struct{}{}
+			<-gate
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"acct-1","canSendRealTimePayments":true}`))
+	}))
+	defer srv.Close()
+	m, _ := NewMercury(MercuryConfig{BaseURL: srv.URL, AccountID: "acct-1", Token: "dummy-test-token"})
+	ctx := context.Background()
+	if ok, err := m.CanSend(ctx, MethodRTP); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	// refresh in flight: the lock is free
+	m.now = func() time.Time { return time.Now().Add(rtpTTL + time.Minute) }
+	hold.Store(true)
+	done := make(chan struct{})
+	go func() { _, _ = m.CanSend(ctx, MethodRTP); close(done) }()
+	<-entered
+	if !m.mu.TryLock() {
+		t.Fatal("the mutex is held across the network call")
+	}
+	m.mu.Unlock()
+	close(gate)
+	<-done
+	hold.Store(false)
+	// the server goes away: a stale answer holds for an hour, then it is unknown
+	srv.Close()
+	m.now = func() time.Time { return time.Now().Add(rtpTTL + rtpTTL + 2*time.Minute) }
+	if ok, err := m.CanSend(ctx, MethodRTP); !ok || err != nil {
+		t.Fatalf("a stale answer under the limit should hold: %v %v", ok, err)
+	}
+	m.now = func() time.Time { return time.Now().Add(rtpTTL + time.Minute + rtpStaleLimit + time.Minute) }
+	if ok, err := m.CanSend(ctx, MethodRTP); ok || err == nil {
+		t.Fatalf("older than the limit it is unknown: %v %v", ok, err)
+	}
+}
+
+// A rail that cannot say whether an account may send is not assumed to allow it.
+type railOnly struct{ Rail }
+
+func TestServiceCanSendFailsClosedWithoutAnEligibilityCheck(t *testing.T) {
+	s := &Service{Rail: railOnly{}}
+	if ok, err := s.CanSend(context.Background(), MethodRTP); ok || err != nil {
+		t.Fatalf("rtp: %v %v", ok, err)
+	}
+	if ok, _ := s.CanSend(context.Background(), MethodACH); !ok {
+		t.Fatal("ACH needs no check")
 	}
 }

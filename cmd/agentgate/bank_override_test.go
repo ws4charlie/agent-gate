@@ -53,3 +53,32 @@ func TestBankListAndShowShowTheOverride(t *testing.T) {
 		t.Fatalf("show: %v\n%s", err, show)
 	}
 }
+
+// show prints every note that applies: the override, the unconfirmed submission and the alarm.
+func TestBankShowPrintsAllNotes(t *testing.T) {
+	c := newCLI(t)
+	ctx := context.Background()
+	store := bank.NewStore(c.pool)
+	p, _, err := store.Create(ctx, bank.Payment{AccountID: c.acct, AgentID: "ag", IdemKey: "n", Fingerprint: "n", RecipientID: "r", Amount: 1_000_000_000,
+		State: bank.Received, Method: bank.MethodRTP, DuplicateOverride: true}, "t", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	yes := true
+	if _, err := store.Note(ctx, p.ID, "t", nil, bank.Change{Unconfirmed: &yes, Alarm: bank.AlarmUnconfirmed}); err != nil {
+		t.Fatal(err)
+	}
+	out, err := c.run("bank", "show", p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"duplicate_override", "submission unconfirmed", "ALARM     unconfirmed_timeout"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("show lacks %q:\n%s", want, out)
+		}
+	}
+	list, _ := c.run("bank", "list")
+	if !strings.Contains(list, "(unconfirmed)(ALARM)") {
+		t.Fatalf("list:\n%s", list)
+	}
+}

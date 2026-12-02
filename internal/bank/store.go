@@ -29,7 +29,13 @@ type Payment struct {
 	DuplicateOverride bool
 	// SubmitUnconfirmed: the request to the bank got no clear answer, so it is not known
 	// whether the bank has it. The payment stays held until Gate has asked the bank.
-	SubmitUnconfirmed    bool
+	SubmitUnconfirmed bool
+	// UnconfirmedAt is when it became unconfirmed; Alarm is what a person has to look at
+	// (see the Alarm* codes) and AlarmAt when it was raised.
+	UnconfirmedAt        *time.Time
+	Alarm                string
+	AlarmAt              *time.Time
+	alarmNow             bool // set by the change that raises the alarm, for its audit row
 	Purpose              Purpose
 	CreatedAt, UpdatedAt time.Time
 	SentAt               *time.Time
@@ -65,14 +71,14 @@ func (s *Store) SetClock(f func() time.Time) { s.now = f }
 func (s *Store) at() time.Time { return s.now().UTC().Truncate(time.Microsecond) }
 
 const cols = `id, account_id, agent_id, idem_key, fingerprint, recipient_id, amount_nanos, memo, task_id, state, rule,
-	hold_id, mercury_request_id, mercury_txn_id, created_at, updated_at, sent_at, bank_env, method, purpose_category, purpose_info, duplicate_override, submit_unconfirmed`
+	hold_id, mercury_request_id, mercury_txn_id, created_at, updated_at, sent_at, bank_env, method, purpose_category, purpose_info, duplicate_override, submit_unconfirmed, unconfirmed_at, alarm, alarm_at`
 
 func scan(row pgx.Row) (Payment, error) {
 	var p Payment
 	var amt int64
 	var st, method string
 	err := row.Scan(&p.ID, &p.AccountID, &p.AgentID, &p.IdemKey, &p.Fingerprint, &p.RecipientID, &amt, &p.Memo, &p.TaskID, &st,
-		&p.Rule, &p.HoldID, &p.RequestID, &p.TxnID, &p.CreatedAt, &p.UpdatedAt, &p.SentAt, &p.Env, &method, &p.Purpose.Category, &p.Purpose.AdditionalInfo, &p.DuplicateOverride, &p.SubmitUnconfirmed)
+		&p.Rule, &p.HoldID, &p.RequestID, &p.TxnID, &p.CreatedAt, &p.UpdatedAt, &p.SentAt, &p.Env, &method, &p.Purpose.Category, &p.Purpose.AdditionalInfo, &p.DuplicateOverride, &p.SubmitUnconfirmed, &p.UnconfirmedAt, &p.Alarm, &p.AlarmAt)
 	p.Amount, p.State, p.Method = money.Nanos(amt), State(st), Method(method)
 	return p, err
 }
@@ -117,7 +123,7 @@ func writeEvent(ctx context.Context, tx pgx.Tx, p Payment, from, to State, actor
 	if strings.HasPrefix(string(to), "bank_") {
 		status = string(to)
 	}
-	if from == to && p.Rule == RuleRTPAlarm {
+	if p.alarmNow {
 		status = "bank_alarm" // not a success: a person must look
 	}
 	cost := int64(0)
@@ -144,10 +150,10 @@ func (s *Store) Create(ctx context.Context, p Payment, actor string, detail map[
 		return Payment{}, false, err
 	}
 	defer tx.Rollback(ctx)
-	tag, err := tx.Exec(ctx, `INSERT INTO bank_payments (`+cols+`) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
+	tag, err := tx.Exec(ctx, `INSERT INTO bank_payments (`+cols+`) VALUES (`+placeholders(26)+`)
 		ON CONFLICT (account_id, agent_id, idem_key) DO NOTHING`,
 		p.ID, p.AccountID, p.AgentID, p.IdemKey, p.Fingerprint, p.RecipientID, int64(p.Amount), p.Memo, p.TaskID, string(p.State), p.Rule,
-		p.HoldID, p.RequestID, p.TxnID, p.CreatedAt, p.UpdatedAt, p.SentAt, p.Env, string(p.Method), p.Purpose.Category, p.Purpose.AdditionalInfo, p.DuplicateOverride, p.SubmitUnconfirmed)
+		p.HoldID, p.RequestID, p.TxnID, p.CreatedAt, p.UpdatedAt, p.SentAt, p.Env, string(p.Method), p.Purpose.Category, p.Purpose.AdditionalInfo, p.DuplicateOverride, p.SubmitUnconfirmed, p.UnconfirmedAt, p.Alarm, p.AlarmAt)
 	if err != nil {
 		return Payment{}, false, err
 	}
@@ -192,19 +198,21 @@ func (s *Store) List(ctx context.Context, limit int) ([]Payment, error) {
 	return out, rows.Err()
 }
 
-// Open returns the payments the poller still has to look at: not final, and a
-// settled one only while a bad ending is still possible for its method (an ACH
-// return takes days; a settled wire is done).
+// Open returns the payments the poller still has to look at: not final, and a settled one only
+// while a bad ending (an ACH return) or an alarm (RTP) is still possible for its method. A sent
+// payment that has an alarm is dropped once its alarm window has passed.
 func (s *Store) Open(ctx context.Context) ([]Payment, error) {
+	now := s.at()
+	args := []any{now.Add(-24 * time.Hour)}
 	q := `SELECT ` + cols + ` FROM bank_payments
-		WHERE state IN ('received','awaiting_gate_approval','awaiting_bank_approval','bank_approved','sent')`
-	args := []any{}
+		WHERE state IN ('received','awaiting_gate_approval','awaiting_bank_approval','bank_approved')
+		   OR (state='sent' AND NOT (alarm <> '' AND sent_at < $1))`
 	for _, m := range Methods() {
-		w := m.ReturnWindow()
+		w := m.WatchWindow()
 		if w <= 0 {
 			continue
 		}
-		args = append(args, string(m), s.at().Add(-w))
+		args = append(args, string(m), now.Add(-w))
 		q += fmt.Sprintf(" OR (state='settled' AND method=$%d AND sent_at > $%d)", len(args)-1, len(args))
 	}
 	rows, err := s.pool.Query(ctx, q+" ORDER BY created_at, id", args...)
@@ -251,6 +259,8 @@ type Change struct {
 	HoldID    string
 	// Unconfirmed, when set, sets or clears the payment's submit_unconfirmed flag.
 	Unconfirmed *bool
+	// Alarm, when set, raises an alarm on the payment (one of the Alarm* codes).
+	Alarm string
 }
 
 // Transition moves a payment to `to` and appends the event and the audit row
@@ -323,12 +333,21 @@ func (s *Store) apply(ctx context.Context, id string, to State, actor string, de
 	}
 	if ch.Unconfirmed != nil {
 		p.SubmitUnconfirmed = *ch.Unconfirmed
+		switch {
+		case !p.SubmitUnconfirmed:
+			p.UnconfirmedAt = nil
+		case p.UnconfirmedAt == nil:
+			p.UnconfirmedAt = &now
+		}
+	}
+	if ch.Alarm != "" {
+		p.Alarm, p.AlarmAt, p.alarmNow = ch.Alarm, &now, true
 	}
 	if to == Sent && p.SentAt == nil {
 		p.SentAt = &now
 	}
-	if _, err := tx.Exec(ctx, `UPDATE bank_payments SET state=$2, rule=$3, mercury_request_id=$4, mercury_txn_id=$5, updated_at=$6, sent_at=$7, hold_id=$8, submit_unconfirmed=$9 WHERE id=$1`,
-		id, string(p.State), p.Rule, p.RequestID, p.TxnID, p.UpdatedAt, p.SentAt, p.HoldID, p.SubmitUnconfirmed); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE bank_payments SET state=$2, rule=$3, mercury_request_id=$4, mercury_txn_id=$5, updated_at=$6, sent_at=$7, hold_id=$8, submit_unconfirmed=$9, unconfirmed_at=$10, alarm=$11, alarm_at=$12 WHERE id=$1`,
+		id, string(p.State), p.Rule, p.RequestID, p.TxnID, p.UpdatedAt, p.SentAt, p.HoldID, p.SubmitUnconfirmed, p.UnconfirmedAt, p.Alarm, p.AlarmAt); err != nil {
 		return Payment{}, false, err
 	}
 	if err := writeEvent(ctx, tx, p, from, to, actor, js(stamped(p, detail)), now); err != nil {
@@ -349,4 +368,30 @@ func (s *Store) HoldStatus(ctx context.Context, holdID string) (string, error) {
 		return "", nil
 	}
 	return st, err
+}
+
+func placeholders(n int) string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = fmt.Sprintf("$%d", i+1)
+	}
+	return strings.Join(out, ",")
+}
+
+// Lease takes the right to file this payment's request at the bank for ttl. Only one
+// holder at a time: the request handler and the poller both file requests, and a
+// second sender could send a request the first has not finished with.
+func (s *Store) Lease(ctx context.Context, id string, ttl time.Duration) (bool, error) {
+	tag, err := s.pool.Exec(ctx, `UPDATE bank_payments SET submit_lease_until=$2
+		WHERE id=$1 AND (submit_lease_until IS NULL OR submit_lease_until < $3)`, id, s.at().Add(ttl), s.at())
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// Unlease gives the right back.
+func (s *Store) Unlease(ctx context.Context, id string) error {
+	_, err := s.pool.Exec(ctx, `UPDATE bank_payments SET submit_lease_until=NULL WHERE id=$1`, id)
+	return err
 }

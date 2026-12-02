@@ -68,15 +68,26 @@ States that cannot occur for a wire: `returned` from `settled` (the only way to 
 
 An RTP is a payment with `method: "rtp"`: tool `mercury/rtp`, network `rtp`, its own registry entry, and the same allowlist, budget and approval rules as the others. It takes no `purpose`. It shares the wire flow but not its assumptions: it settles at once and cannot be undone, so Gate reads its states in the strictest way.
 
-**What it needs.** The paying account must be one at Mercury's partner bank for RTP (Column N.A.): Mercury reports it as `canSendRealTimePayments` on the account. And the recipient's bank must take RTP or FedNow. Gate reads the account flag when it starts (the log says `mercury rtp eligibility`) and again when the answer is ten minutes old. When the flag is false, `rtp` stays registered but a request is refused with `403 rtp_not_eligible`: nothing is held and Mercury is not called. When the flag cannot be read yet, the answer is `503 rtp_eligibility_unknown`. If Mercury refuses a request with a 4xx, for example because the recipient's bank takes neither, the payment ends `failed` with the rule `rtp_refused`.
+**What it needs.** The paying account must be one at Mercury's partner bank for RTP (Column N.A.): Mercury reports it as `canSendRealTimePayments` on the account. And the recipient's bank must take RTP or FedNow. Gate reads the account flag when it starts (the log says `mercury rtp eligibility`) and again when the answer is ten minutes old. If it cannot refresh the answer, the last one holds for at most an hour, and then the flag counts as unknown. When the flag is false, `rtp` stays registered but a request is refused with `403 rtp_not_eligible`: nothing is held and Mercury is not called. When the flag is unknown, the answer is `503 rtp_eligibility_unknown`. Eligibility is checked again right before an approved RTP is filed; if the account has lost it, the payment ends `failed` with the rule `rtp_not_eligible`. If Mercury refuses a request with a 4xx, for example because the recipient's bank takes neither, the payment ends `failed` with the rule `rtp_refused`.
 
-**The timeout rule.** A request to Mercury that times out or gets any unclear answer (a 5xx, a dropped connection) is never read as "not paid" and never sent by another method, ACH included. The payment stays held and shows as unconfirmed (`agentgate bank show` says so). On the next poll Gate asks Mercury whether the first request arrived. If it did, the payment goes on from there. If Mercury has none, Gate sends the same request again under the same idempotency key, so Mercury cannot take it twice. If the lookup itself fails, the payment stays held and Gate asks again on the next poll. Nothing new is sent until it knows.
+**The timeout rule.** A request to Mercury that gets no clear answer (a timeout, a 5xx, a dropped connection, a crash) is never read as "not paid" and never sent by another method, ACH included. Every RTP request carries its idempotency key (`ag-<payment id>`) in the external memo, which Mercury returns when it is looked up. The payment is marked unconfirmed before the request leaves, so a crash cannot lose the mark, and the mark is cleared only by a clear answer or by finding the request. While it is set, `agentgate bank show` says so and the money stays held. On the next poll Gate asks Mercury for the request by its tag:
+
+- **Found:** exactly one request has the tag. The payment goes on from there.
+- **Not found:** Gate sends the same request again, under the same key and by the same method, so Mercury cannot take it twice.
+- **Not sure:** a request that looks like it (same method, recipient and amount) but has no tag is never adopted. Two requests with the tag, or a lookup that fails, are never guessed at either. The payment stays held and nothing is sent. For a look-alike and for two matches an alarm is raised; a lookup that fails is tried again on the next poll.
+- **Refused after an unclear answer:** if Mercury refuses the resend with a 4xx, the first request may already be there, so the payment is not failed. It stays held and an alarm is raised. Only a refusal of a first, clean attempt ends the payment `failed`.
+- **Too long:** a payment unconfirmed for more than 15 minutes raises an alarm.
+
+One sender files a payment's request at a time, so the request that created it and the poller cannot both send. Two payments can never share a Mercury request.
 
 **States.** The same as a wire up to `sent`: a failure before it is sent ends `failed`. After that:
 
-- `sent` and `settled` are final. There is no return window, nothing is watched after `settled`, and `simulate-return` is refused.
-- If Mercury later reports the payment as failed, reversed, blocked or cancelled after it was sent, Gate does not refund and does not change the state. It raises an alarm once: the log says `ALARM`, the chain gets a note, the audit row says `bank_alarm` and the payment's rule becomes `rtp_alarm`. A person checks it at the bank.
-- Cannot occur for an RTP: `returned`, and `settled` followed by any change.
+- `sent` and `settled` are final: there is no return window and `simulate-return` is refused.
+- If Mercury reports the payment as failed, reversed, blocked or cancelled after it was sent, or reports its request as rejected or cancelled, Gate does not refund, does not change the state and does not fail it. It raises an alarm once: the log says `ALARM`, the chain gets a note, the audit row says `bank_alarm` and the payment's alarm column says what (`agentgate bank list` and `show` show it). A person checks it at the bank.
+- A settled RTP is still watched for 24 hours, for the alarm only. A sent payment that has an alarm is not polled once that window has passed.
+- Cannot occur for an RTP: `returned`.
+
+**An alarm changes nothing but the flag.** The alarm codes are `after_sent`, `request_rejected_after_sent`, `request_cancelled_after_sent`, `unmatched_candidate`, `ambiguous_lookup`, `unconfirmed_timeout` and `rejected_after_unclear`.
 
 **The sandbox may not support RTP.** Mercury's documentation does not promise that an RTP completes in the sandbox. If it does not, the rules and the state mapping are covered by automated tests, and the live account is checked when it is open.
 

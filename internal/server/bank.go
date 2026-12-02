@@ -400,6 +400,10 @@ func (c *call) bankPay() {
 	}
 	sp, serr := b.Submit(dctx, p)
 	switch {
+	case errors.Is(serr, bank.ErrNotEligible):
+		c.fail(http.StatusForbidden, StatusPolicyDenied, string(method)+"_not_eligible", "the paying account cannot send by "+string(method),
+			map[string]any{"type": "policy_denied", "rule": string(method) + "_not_eligible", "payment_id": p.ID, "state": string(bank.Failed)})
+		return
 	case errors.Is(serr, bank.ErrRejected):
 		c.fail(http.StatusBadGateway, StatusPaymentFailed, "bank_refused", "the bank refused the payment request",
 			map[string]any{"payment_id": p.ID, "state": string(bank.Failed)})

@@ -127,7 +127,14 @@ func bankCmd(ctx context.Context, args []string, stdout io.Writer) error {
 			purpose += "submission unconfirmed: the bank gave no clear answer; the payment stays held and Gate asks the bank before anything is sent again\n"
 		}
 		if p.DuplicateOverride {
-			purpose = "override  duplicate_override (Mercury's 24-hour guard is skipped; filed only after a Gate approval)\n"
+			purpose += "override  duplicate_override (Mercury's 24-hour guard is skipped; filed only after a Gate approval)\n"
+		}
+		if p.Alarm != "" {
+			at := ""
+			if p.AlarmAt != nil {
+				at = " at " + p.AlarmAt.UTC().Format(time.RFC3339)
+			}
+			purpose += "ALARM     " + p.Alarm + at + ": a person has to check this payment at the bank; nothing was changed\n"
 		}
 		if !p.Purpose.IsZero() {
 			purpose += fmt.Sprintf("purpose   %s %s\n", p.Purpose.Category, p.Purpose.AdditionalInfo)
@@ -164,8 +171,12 @@ func overrideMark(p bank.Payment) string {
 
 // stateMark is the state, with a note when the bank has not confirmed the request.
 func stateMark(p bank.Payment) string {
+	st := string(p.State)
 	if p.SubmitUnconfirmed {
-		return string(p.State) + "(unconfirmed)"
+		st += "(unconfirmed)"
 	}
-	return string(p.State)
+	if p.Alarm != "" {
+		st += "(ALARM)"
+	}
+	return st
 }

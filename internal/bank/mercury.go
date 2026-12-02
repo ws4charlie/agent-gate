@@ -49,9 +49,8 @@ type Mercury struct {
 // rtpTTL is how long the account's RTP eligibility is trusted before it is read again.
 const rtpTTL = 10 * time.Minute
 
-// maxFindScan caps how many requests FindRequest reads. The order Mercury lists them in is
-// not relied on, so the cap is on the count, not on a creation time.
-const maxFindScan = 1000
+// rtpStaleLimit is the longest a stale eligibility answer is used when it cannot be refreshed.
+const rtpStaleLimit = time.Hour
 
 // NewMercury builds the rail. The token is held by the SDK client only.
 func NewMercury(cfg MercuryConfig) (*Mercury, error) {
@@ -82,7 +81,7 @@ func NewMercury(cfg MercuryConfig) (*Mercury, error) {
 }
 
 func fromSDK(a *mercury.SendMoneyApproval) Request {
-	r := Request{ID: a.RequestID, Status: string(a.Status)}
+	r := Request{ID: a.RequestID, Status: string(a.Status), Tag: a.Memo}
 	for _, v := range a.Reviews {
 		r.Reviews = append(r.Reviews, Review{Reviewer: v.ReviewerUserID, Status: string(v.Status), At: v.ReviewedAt})
 	}
@@ -136,6 +135,9 @@ func (m *Mercury) RequestSend(ctx context.Context, r SendReq) (Request, error) {
 		}
 		p.Purpose = mercury.PostTransactionSendMoneyPurposeParam{Simple: simple}
 	}
+	if r.ExternalMemo != "" {
+		p.ExternalMemo = mercury.String(r.ExternalMemo)
+	}
 	if r.Note != "" {
 		p.Note = mercury.String(r.Note)
 	}
@@ -170,65 +172,82 @@ func (m *Mercury) TxnForRequest(ctx context.Context, requestID string) (*Txn, er
 
 // CanSend implements Eligibility. Only RTP depends on the account: Mercury's
 // canSendRealTimePayments says whether its partner bank supports it. The answer is
-// read when first asked and again when it is older than rtpTTL; when a refresh
-// fails the last answer is used, and with none the error is returned.
+// read when first asked and again when it is older than rtpTTL. When a refresh fails
+// the last answer is used for up to rtpStaleLimit; older than that, or with no answer
+// yet, it is unknown and the error is returned. The lock is never held while the
+// network is asked.
 func (m *Mercury) CanSend(ctx context.Context, method Method) (bool, error) {
 	if method != MethodRTP {
 		return true, nil
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	now := time.Now
 	if m.now != nil {
 		now = m.now
 	}
-	if m.rtpKnown && now().Sub(m.rtpAt) < rtpTTL {
-		return m.rtpOK, nil
+	m.mu.Lock()
+	known, ok, at := m.rtpKnown, m.rtpOK, m.rtpAt
+	m.mu.Unlock()
+	if known && now().Sub(at) < rtpTTL {
+		return ok, nil
 	}
 	acct, err := m.c.Accounts.Get(ctx, m.account)
 	if err != nil {
-		if m.rtpKnown {
-			return m.rtpOK, nil
+		if known && now().Sub(at) < rtpStaleLimit {
+			return ok, nil
 		}
 		return false, err
 	}
+	m.mu.Lock()
 	m.rtpKnown, m.rtpOK, m.rtpAt = true, acct.CanSendRealTimePayments, now()
-	return m.rtpOK, nil
+	m.mu.Unlock()
+	return acct.CanSendRealTimePayments, nil
 }
 
-// FindRequest implements Finder: the account's recent requests, matched on method,
-// recipient and amount, created at or after notBefore. It never guesses: more than
-// one match is ErrAmbiguousLookup.
-func (m *Mercury) FindRequest(ctx context.Context, r SendReq, notBefore time.Time) (*Request, error) {
+// FindRequest implements Finder. It reads every page of the account's requests (the order
+// Mercury lists them in is not relied on) and looks at those filed at or after notBefore
+// with the same method, recipient and amount. The one whose external memo is the payment's
+// tag is the exact match. One with no memo at all is reported as unmatched, never adopted.
+// One with another memo belongs to something else and is ignored.
+func (m *Mercury) FindRequest(ctx context.Context, r SendReq, notBefore time.Time) (Found, error) {
 	pm, err := sdkMethod(r.Method)
 	if err != nil {
-		return nil, err
+		return Found{}, err
+	}
+	if r.ExternalMemo == "" {
+		return Found{}, errors.New("bank: a lookup needs the request's tag")
 	}
 	pager := m.c.Payments.ListAutoPaging(ctx, mercury.PaymentListParams{AccountID: mercury.String(m.account), Limit: mercury.Int(200)})
-	var found []*mercury.SendMoneyApproval
-	for scanned := 0; pager.Next() && len(found) < 2 && scanned < maxFindScan; scanned++ {
+	var out Found
+	var exact []Request
+	for pager.Next() {
 		a := pager.Current()
 		created, perr := time.Parse(time.RFC3339, a.CreatedAt)
 		if perr != nil {
-			return nil, fmt.Errorf("bank: request %s has no usable creation time", a.RequestID)
+			return Found{}, fmt.Errorf("bank: request %s has no usable creation time", a.RequestID)
 		}
 		if created.Before(notBefore.Add(-time.Minute)) {
 			continue // older than the payment: not its request
 		}
-		if a.PaymentMethod == pm && a.RecipientID == r.RecipientID && int64(math.Round(a.Amount*100)) == r.Cents {
-			c := a
-			found = append(found, &c)
+		if a.PaymentMethod != pm || a.RecipientID != r.RecipientID || int64(math.Round(a.Amount*100)) != r.Cents {
+			continue
+		}
+		req := fromSDK(&a)
+		switch req.Tag {
+		case r.ExternalMemo:
+			exact = append(exact, req)
+		case "":
+			out.Unmatched = append(out.Unmatched, req)
 		}
 	}
 	if err := pager.Err(); err != nil {
-		return nil, classify(err)
+		return Found{}, classify(err)
 	}
-	switch len(found) {
+	switch len(exact) {
 	case 0:
-		return nil, nil
+		return out, nil
 	case 1:
-		req := fromSDK(found[0])
-		return &req, nil
+		out.Exact = &exact[0]
+		return out, nil
 	}
-	return nil, ErrAmbiguousLookup
+	return Found{}, ErrAmbiguousLookup
 }

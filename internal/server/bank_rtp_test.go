@@ -233,13 +233,13 @@ func TestRTPStates(t *testing.T) {
 	b.poll()
 	b.poll()
 	p := b.payment(id)
-	if p.State != bank.Sent || p.Rule != "rtp_alarm" || b.balance().Balance != 970*usd {
-		t.Fatalf("after a reversal: %s rule %q balance %+v (no state change, no refund)", p.State, p.Rule, b.balance())
+	if p.State != bank.Sent || p.Alarm != "after_sent" || p.Rule == "rtp_alarm" || b.balance().Balance != 970*usd {
+		t.Fatalf("after a reversal: %s alarm %q rule %q balance %+v (no state change, no refund)", p.State, p.Alarm, p.Rule, b.balance())
 	}
 	evs, _ := b.svc.Store.Events(ctx, id)
 	alarms := 0
 	for _, e := range evs {
-		if strings.Contains(e.Detail, `"alarm":"rtp_after_sent"`) {
+		if strings.Contains(e.Detail, `"alarm":"after_sent"`) {
 			alarms++
 		}
 	}
@@ -253,7 +253,7 @@ func TestRTPStates(t *testing.T) {
 		t.Fatalf("simulate-return: %v", err)
 	}
 
-	// settled is the end: not watched
+	// settled is the end (it is watched for the alarm window only: see TestRTPSettledIsWatchedForAnAlarm)
 	_, m = b.payRTP("10", "s")
 	sid := m["payment_id"].(string)
 	b.fake.SetRequest("req-3", bank.ReqApproved)
@@ -261,12 +261,6 @@ func TestRTPStates(t *testing.T) {
 	b.poll()
 	if b.payment(sid).State != bank.Settled {
 		t.Fatalf("%s", b.payment(sid).State)
-	}
-	open, _ := b.svc.Store.Open(ctx)
-	for _, o := range open {
-		if o.ID == sid {
-			t.Fatal("a settled RTP is still watched")
-		}
 	}
 }
 
