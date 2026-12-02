@@ -66,7 +66,7 @@ States that cannot occur for a wire: `returned` from `settled` (the only way to 
 
 ## When the bank gives no clear answer
 
-**The timeout rule.** A request to Mercury that gets no clear answer (a timeout, a 5xx, a dropped connection, a crash) is never read as "not paid" and never sent by another method. Every request carries its idempotency key (`ag-<payment id>`) in the external memo, which Mercury returns when it is looked up. The payment is marked unconfirmed before the request leaves, so a crash cannot lose the mark, and the mark is cleared only by a clear answer or by finding the request. While it is set, `agentgate bank show` says so and the money stays held. On the next poll Gate asks Mercury for the request by its tag:
+**The timeout rule.** A request to Mercury that gets no clear answer (a timeout, a 5xx, a dropped connection, a crash) is never read as "not paid" and never sent by another method. Every request carries its idempotency key (`ag-<payment id>`) in the external memo, which Mercury returns when it is looked up. The payment is marked unconfirmed before the request leaves, with a `submit_attempt` event in its chain, so a crash cannot lose the mark and a first attempt whose outcome is unknown leaves a trace, and the mark is cleared only by a clear answer or by finding the request. While it is set, `agentgate bank show` says so and the money stays held. On the next poll Gate asks Mercury for the request by its tag:
 
 - **Found:** exactly one request has the tag. The payment goes on from there.
 - **Not found:** Gate sends the same request again, under the same key and by the same method, so Mercury cannot take it twice.
@@ -80,7 +80,9 @@ One sender files a payment's request at a time (a lease on the payment, given ba
 
 **The first live RTP.** Before relying on the lookup for an RTP, confirm that Mercury accepts and returns `externalMemo` for one: it was checked on an ACH and a wire request in the sandbox, not on an RTP, because the sandbox completes none. Until it is confirmed, an unconfirmed RTP ends in an alarm for a human.
 
-**Payments filed before requests carried a tag.** Until the tag existed, an ACH or wire request had no tag and no mark. A payment that was waiting for its request when the tag was introduced is marked untagged. Gate cannot look it up, so it never resends it and never adopts a look-alike: it is held with the alarm `untagged_payment`, and a person ends it with `agentgate bank resolve`. This applies to existing rows only.
+**The tag is visible to the recipient.** It travels in `externalMemo`, which Mercury shows to the payee, so the recipient sees `ag-<payment id>` on the payment. It holds no other data. It was checked in the sandbox that Mercury accepts it and returns it on an ACH and on a wire request.
+
+**Payments filed before requests carried a tag.** Until the tag existed, an ACH or wire request had no tag and no mark. A payment that was waiting for its request when the tag was introduced is marked untagged. Gate cannot look it up, so it never resends it and never adopts a look-alike: it is held with the alarm `untagged_payment`, and a person ends it with `agentgate bank resolve`. This applies to existing rows only. Gate also marks such rows when it starts, for a payment an older binary made after the migration ran; the marking is idempotent and touches only a payment with no tag history.
 
 What differs by method stays as it was. An ACH keeps its return window. After it was sent, a failed or reversed ACH or wire still ends `returned` with a refund (the "no refund after sent" rule and its alarms are RTP's only).
 
@@ -144,6 +146,7 @@ A weekly payment of the same amount is outside the window and needs no override.
 - An approved ACH stays `pending` at Mercury, so Gate holds it at `bank_approved`. It never reached `sent` or `settled`.
 - An approved domestic wire failed at Mercury with a generic error. Gate mapped it to `failed` and released the hold.
 - The 24-hour guard did not fire for a second request while the first was still pending.
+- An ACH request filed through Gate with the tag was accepted, and Mercury returned the tag as the request's memo.
 - A wire request filed through Gate with the tag in `externalMemo` was accepted, and Mercury returned the tag as the request's memo.
 - The sandbox account reports `canSendRealTimePayments: true`, but Mercury refused an RTP to the sandbox's RTP test recipient ("the recipient's routing number does not support real-time payments"). Gate ended it `failed` with the rule `rtp_refused` and freed the hold. No RTP completed in the sandbox.
 
@@ -171,5 +174,7 @@ A real ACH return is found by the poller: Mercury reports the transaction as rev
 **IP allowlist.** Mercury asks for the source IP on the token's allowlist only for direct send (`createTransaction`), which skips approval. Gate uses the request path (`request-send-money`), whose control is the approval in Mercury, and it needs no fixed egress IP. So no proxy is needed. `AG_MERCURY_PROXY` matters only if Gate ever moves to direct send. Confirm it in production against the real token and the endpoints Gate actually calls.
 
 **Second approver.** Production needs a second Mercury user with approve rights, as above.
+
+**Deploying.** Drain the old binary before migrations `0023` and `0024` run: a gateway that does not tag its requests must not keep creating ACH or wire payments after the migration. If one does, the payments it leaves have no tag history. Gate marks those rows when it starts (see above), and they are held with an alarm until a person resolves them.
 
 Moving off the sandbox is a deliberate change: the base URL is set on purpose, the log then says `NOT the sandbox`, and `simulate-return` stays refused.

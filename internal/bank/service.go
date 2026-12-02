@@ -64,7 +64,9 @@ type Service struct {
 	// after it was sent (before the answer is recorded). An error returned stops Submit there.
 	FaultAfterMark func() error
 	// SendTimeout bounds one irrevocable RequestSend (default 45 s); the lease is derived from it.
-	SendTimeout    time.Duration
+	SendTimeout time.Duration
+	// LookupTimeout bounds one lookup of a request at the bank (default 30 s).
+	LookupTimeout  time.Duration
 	FaultAfterSend func() error
 	// Env is where this gateway's bank is: "sandbox" or "production". Every
 	// payment records it, and a simulated return is allowed only on a sandbox payment.
@@ -183,6 +185,17 @@ func (s *Service) SubmitTimeout() time.Duration {
 		return s.SendTimeout
 	}
 	return defaultSendTimeout
+}
+
+// defaultLookupTimeout bounds one lookup.
+const defaultLookupTimeout = 30 * time.Second
+
+// SubmitLookup is how long one lookup of a request may take.
+func (s *Service) SubmitLookup() time.Duration {
+	if s.LookupTimeout > 0 {
+		return s.LookupTimeout
+	}
+	return defaultLookupTimeout
 }
 
 // SubmitLease is how long a sender holds a payment's right to file its request: the send
@@ -370,7 +383,7 @@ func (s *Service) submit(ctx context.Context, p Payment) (Payment, error) {
 		// look-alike is adopted. A person ends it with `agentgate bank resolve`.
 		np, _ := s.raiseAlarm(ctx, p, AlarmUntagged, map[string]any{
 			"action": "none taken: this payment's request carries no tag, so it cannot be found; nothing is resent. Look at it at the bank, then run: agentgate bank resolve " + p.ID})
-		return np, errHeld
+		return np, nil // the alarm says it; the poller does not log it again on every pass
 	}
 	if !clean {
 		f, ok := s.Rail.(Finder)
@@ -383,7 +396,9 @@ func (s *Service) submit(ctx context.Context, p Payment) (Payment, error) {
 			return p, nil
 		}
 		_ = s.Store.TouchLookup(ctx, p.ID)
-		found, err := f.FindRequest(ctx, req, p.CreatedAt)
+		lctx, lcancel := context.WithTimeout(ctx, s.SubmitLookup())
+		found, err := f.FindRequest(lctx, req, p.CreatedAt)
+		lcancel()
 		switch {
 		case errors.Is(err, ErrAmbiguousLookup):
 			np, _ := s.raiseAlarm(ctx, p, AlarmAmbiguous, map[string]any{"error": err.Error()})
@@ -420,8 +435,10 @@ func (s *Service) submit(ctx context.Context, p Payment) (Payment, error) {
 			}
 			return np, ErrNotEligible
 		}
-		// Marked before the request leaves, on its own, so a crash cannot lose it.
-		if p, err = s.Store.MarkUnconfirmed(ctx, p.ID); err != nil {
+		// Marked before the request leaves, with its own event, committed on its own: a crash cannot lose
+		// it, and a first attempt whose outcome is unknown leaves a trace.
+		yes := true
+		if p, err = s.Store.Note(ctx, p.ID, "gate", map[string]any{"submit_attempt": true}, Change{Unconfirmed: &yes}); err != nil {
 			return p, err
 		}
 	}
@@ -431,6 +448,14 @@ func (s *Service) submit(ctx context.Context, p Payment) (Payment, error) {
 		}
 	}
 
+	// The lookup can have taken long enough for the lease to run out and be taken by another sender.
+	// The lease is renewed here, only if it is still this sender's: if not, nothing is sent.
+	if ok, rerr := s.Store.RenewLease(ctx, p.ID, token, s.SubmitTimeout()+leaseMargin); rerr != nil {
+		return p, rerr
+	} else if !ok {
+		s.log().Warn("bank: lease lost before the send, nothing sent", "payment", p.ID)
+		return p, nil
+	}
 	sctx, cancel := context.WithTimeout(ctx, s.SubmitTimeout())
 	res, err := s.Rail.RequestSend(sctx, req)
 	cancel()

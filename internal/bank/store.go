@@ -176,7 +176,7 @@ func (s *Store) Create(ctx context.Context, p Payment, actor string, detail map[
 		old, err := scan(tx.QueryRow(ctx, `SELECT `+cols+` FROM bank_payments WHERE account_id=$1 AND agent_id=$2 AND idem_key=$3`, p.AccountID, p.AgentID, p.IdemKey))
 		return old, false, err
 	}
-	if err := writeEvent(ctx, tx, p, "", p.State, actor, js(stamped(p, detail)), p.CreatedAt); err != nil {
+	if err := writeEvent(ctx, tx, p, "", p.State, actor, js(stamped(p, withTag(detail))), p.CreatedAt); err != nil {
 		return Payment{}, false, err
 	}
 	return p, true, tx.Commit(ctx)
@@ -415,11 +415,41 @@ func (s *Store) Unlease(ctx context.Context, id, token string) error {
 	return err
 }
 
-// MarkUnconfirmed records, before a request leaves, that it is not known whether it arrived. It
-// is committed on its own; only a clear answer or a found request clears it. It is a mark on the
-// row, not a state change, so it writes no event.
-func (s *Store) MarkUnconfirmed(ctx context.Context, id string) (Payment, error) {
-	return scan(s.pool.QueryRow(ctx, `UPDATE bank_payments SET submit_unconfirmed=true, unconfirmed_at=COALESCE(unconfirmed_at,$2) WHERE id=$1 RETURNING `+cols, id, s.at()))
+// withTag stamps the creation event of a payment made by code that tags its requests. A payment
+// whose first event lacks it was made by an older binary and has no tag history.
+func withTag(m map[string]any) map[string]any {
+	out := map[string]any{"tagged": true}
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+// MarkUntagged marks, as migration 0023 did, the ACH and wire payments that are waiting for their
+// request and have no tag history: made by a binary that did not tag its requests (one that kept
+// running after the migration, during a rolling deploy). Run at gateway start. It is idempotent
+// and touches only such rows: a payment made by tagging code has "tagged" on its first event, an
+// RTP payment was always tagged, and a payment already marked is skipped. It returns how many it marked.
+func (s *Store) MarkUntagged(ctx context.Context) (int, error) {
+	tag, err := s.pool.Exec(ctx, `UPDATE bank_payments p
+		SET untagged = true, submit_unconfirmed = true, unconfirmed_at = COALESCE(unconfirmed_at, $1)
+		WHERE p.method <> 'rtp' AND p.state = 'awaiting_bank_approval' AND p.mercury_request_id = ''
+		  AND NOT p.untagged
+		  AND NOT EXISTS (SELECT 1 FROM bank_payment_events e WHERE e.payment_id = p.id AND e.seq = 1 AND e.detail LIKE '%"tagged":true%')`, s.at())
+	if err != nil {
+		return 0, err
+	}
+	return int(tag.RowsAffected()), nil
+}
+
+// RenewLease extends the lease to ttl from now, but only for the holder of token, and only while
+// the payment is still leased to it. false means it was lost: the caller must not send.
+func (s *Store) RenewLease(ctx context.Context, id, token string, ttl time.Duration) (bool, error) {
+	tag, err := s.pool.Exec(ctx, `UPDATE bank_payments SET submit_lease_until=$3 WHERE id=$1 AND submit_lease_token=$2`, id, token, s.at().Add(ttl))
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
 // TouchLookup records that the bank was just asked about this payment's request.
