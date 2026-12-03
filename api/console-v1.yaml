@@ -724,7 +724,7 @@ components:
         used_at: {type: [string, "null"], format: date-time}
     Payment:
       type: object
-      required: [id, rail, at, account_id, agent_id, agent_name, tool, status, outcome, amount, charged, payee, decision, rule, reason, vault_outcome, vault_code, tx_hash, bank_ref, network]
+      required: [id, rail, at, account_id, agent_id, agent_name, tool, status, outcome, amount, charged, payee, decision, rule, reason, vault_outcome, vault_code, vault_credential_id, tx_hash, bank_ref, network]
       properties:
         id: {type: string}
         rail: {type: string, enum: [x402, bank]}
@@ -743,6 +743,11 @@ components:
         reason: {type: string}
         vault_outcome: {type: string, description: "QuorumVault's answer: signed, refused, bad_signature, unavailable or error; empty when Vault was not asked."}
         vault_code: {type: string, description: Vault's refusal code.}
+        vault_credential_id:
+          type: [string, "null"]
+          description: >-
+            The Gate credential of the QuorumVault attempt recorded on this payment's own audit row; link it to /vault/signatures/{credential_id}.
+            null when Vault was not asked (bank rail, refusal before signing, a payment from before the id was recorded) or when no id was recorded.
         tx_hash: {type: string}
         bank_ref: {type: string}
         network:
