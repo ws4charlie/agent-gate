@@ -131,9 +131,18 @@ func newRig(t *testing.T) *rig {
 	r.clock.Store(time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC).UnixNano())
 	st := NewStore(pool)
 	st.SetClock(r.now)
-	r.svc = &Service{Store: st, Rail: r.fake, Charges: ag, Ledger: led, Approvals: approval.NewStore(pool), Env: "sandbox", Now: r.now,
+	r.svc = &Service{Store: st, Rail: r.fake, Charges: ag, Ledger: led, Approvals: r.approvals(), Env: "sandbox", Now: r.now,
 		Log: slog.New(slog.NewTextHandler(r.logs, nil))}
 	return r
+}
+
+// approvals is the only way a card test makes an approval store: on the rig
+// clock, so expiry never depends on the date the test runs (see
+// TestApprovalStoresUseTheRigClock).
+func (r *rig) approvals() *approval.Store {
+	s := approval.NewStore(r.pool)
+	s.SetClock(r.now)
+	return s
 }
 
 func (r *rig) now() time.Time          { return time.Unix(0, r.clock.Load()).UTC() }
@@ -636,7 +645,7 @@ func (r *rig) awaiting(c Card, ttl time.Duration) (Purchase, approval.Approval) 
 	if p, _, err = r.svc.Store.Transition(ctx, p.ID, PurchaseAwaitingApproval, "test", nil, Change{}, nil); err != nil {
 		r.t.Fatal(err)
 	}
-	a, _, err := approval.NewStore(r.pool).Create(ctx, approval.Approval{AgentID: r.agent.ID, AccountID: r.acct, IdemKey: key, RequestID: "r", Kind: "payment",
+	a, _, err := r.approvals().Create(ctx, approval.Approval{AgentID: r.agent.ID, AccountID: r.acct, IdemKey: key, RequestID: "r", Kind: "payment",
 		Fingerprint: key, HoldID: hold}, ttl)
 	if err != nil {
 		r.t.Fatal(err)
@@ -648,7 +657,7 @@ func TestSweepFinishesPurchasesThatCannotMoveOn(t *testing.T) {
 	r := newRig(t)
 	ctx := context.Background()
 	c := r.debitCard()
-	q := &approval.Queue{Store: approval.NewStore(r.pool), Ledger: ledger.New(r.pool)}
+	q := &approval.Queue{Store: r.approvals(), Ledger: ledger.New(r.pool)}
 
 	denied, a := r.awaiting(c, time.Hour)
 	if _, err := q.Deny(ctx, a.ID, "alice"); err != nil {
@@ -809,7 +818,7 @@ func TestSweepLeavesAFreshlyConsumedApprovalAlone(t *testing.T) {
 	if _, err := r.pool.Exec(ctx, `UPDATE card_purchases SET updated_at = $2 WHERE id=$1`, p.ID, r.now().Add(-time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	q := &approval.Queue{Store: approval.NewStore(r.pool), Ledger: ledger.New(r.pool)}
+	q := &approval.Queue{Store: r.approvals(), Ledger: ledger.New(r.pool)}
 	if _, err := q.Allow(ctx, a.ID, "alice"); err != nil {
 		t.Fatal(err)
 	}
