@@ -66,6 +66,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		err = consoleAPICmd(ctx, args[1:], stdout)
 	case "gatecred":
 		err = gatecredCmd(args[1:], stdout)
+	case "vault":
+		err = vaultCmd(args[1:], stdout)
 	case "help", "-h", "--help":
 		usage(stdout)
 	default:
@@ -104,7 +106,8 @@ commands:
   console     the local web console: overview, controls, research tasks
   console-api the product console's read API (OIDC bearer tokens, roles, tenants)
   gatecred    keygen [--file F] [--kid K]: the key Gate signs QuorumVault credentials with
-              install --from F --to T: copy that key (e.g. from a Secret volume) into the form the gateway loads`)
+              install --from F --to T: copy that key (e.g. from a Secret volume) into the form the gateway loads
+  vault       cert csr --key K --csr C | cert install --key K --cert-in F --cert P: Gate's own Vault client certificate`)
 }
 
 func migrate(ctx context.Context, args []string, stdout io.Writer) error {

@@ -51,6 +51,16 @@ It charges the agent in test USDC, which goes to our own address, then runs the 
 
 This proves the payment path works on a public network. It doesn't prove it works with a seller we don't control.
 
+## Renewing the Vault certificate
+
+Each Gate has its own 30-day client certificate from QuorumVault. To renew it:
+
+1. `agentgate vault cert csr --key new.key --csr new.csr` makes a fresh key (never printed) and prints the request.
+2. Paste the request into the Vault console's certificate wizard (an admin does this) and save the certificate it returns.
+3. `agentgate vault cert install --key new.key --cert-in gate.crt` checks that the certificate fits the key, carries Gate's identity (`business/agentgate-<slug>`, or the older shared `business/agentgate`), is a client certificate, chains to `AG_VAULT_CA` and is valid now. Only then does it write the key and certificate to `AG_VAULT_KEY` and `AG_VAULT_CERT`. If anything is wrong, nothing on disk changes.
+
+A running Gate reloads the pair by itself; no restart. It never uses a certificate whose key doesn't match, so a reload that catches the two files mid-update just keeps the current certificate until the pair is complete.
+
 ## Good to know
 
 - This runs on testnets only, and the wallet refuses mainnet.

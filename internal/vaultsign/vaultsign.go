@@ -171,7 +171,8 @@ func newClient(cfg Config, rt http.RoundTripper) *Client {
 // A redirect would send the bearer token and the credential somewhere else.
 func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
-// GateSPIFFE is the one identity Vault accepts on this route.
+// GateSPIFFE is the legacy shared identity; a per-Gate certificate carries
+// GateSPIFFE + "-<slug>" (see CheckGateSPIFFE).
 const GateSPIFFE = "spiffe://quorumvault/business/agentgate"
 
 // certReloader reloads the client certificate when its files change (mtime
@@ -238,8 +239,11 @@ func (r *certReloader) load() (*tls.Certificate, time.Time, error) {
 	if err != nil {
 		return nil, time.Time{}, err
 	}
-	if len(leaf.URIs) != 1 || leaf.URIs[0].String() != GateSPIFFE {
-		return nil, time.Time{}, fmt.Errorf("certificate URI SAN must be exactly %s", GateSPIFFE)
+	if len(leaf.URIs) != 1 {
+		return nil, time.Time{}, fmt.Errorf("certificate must have exactly one URI SAN")
+	}
+	if _, err := CheckGateSPIFFE(leaf.URIs[0].String()); err != nil {
+		return nil, time.Time{}, err
 	}
 	if !r.now().Before(leaf.NotAfter) {
 		return nil, time.Time{}, fmt.Errorf("certificate expired at %s", leaf.NotAfter.UTC().Format(time.RFC3339))

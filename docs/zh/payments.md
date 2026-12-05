@@ -51,6 +51,16 @@ USDC 还支持用签名付款。钱包不亲自转账，而是签一张“付给
 
 这能证明付款流程在公共网络上走得通，但不能证明它和我们控制不了的卖家对接过。
 
+## 续期 Vault 证书
+
+每个 Gate 都有 QuorumVault 签发的、有效期 30 天的专属客户端证书。续期步骤：
+
+1. `agentgate vault cert csr --key new.key --csr new.csr` 生成新密钥（不会打印）并输出证书请求。
+2. 把请求粘贴到 Vault 控制台的证书向导（由管理员操作），保存返回的证书。
+3. `agentgate vault cert install --key new.key --cert-in gate.crt` 会检查：证书与密钥匹配、带有 Gate 的身份（`business/agentgate-<slug>`，或旧的共用身份 `business/agentgate`）、是客户端证书、能链到 `AG_VAULT_CA`、当前有效。全部通过才会把密钥和证书写入 `AG_VAULT_KEY` 和 `AG_VAULT_CERT`；任何一项不对，磁盘上都不会有改动。
+
+运行中的 Gate 会自己重新加载这一对文件，无需重启。密钥不匹配的证书永远不会被使用，所以如果恰好在两个文件更新到一半时重新加载，Gate 会继续用当前证书，等这一对写完整。
+
 ## 需要知道的
 
 - 目前只能在测试网运行，钱包会拒绝主网。

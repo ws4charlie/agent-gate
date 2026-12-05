@@ -56,3 +56,6 @@ func NewUnchecked(cfg Config) (*Client, error) {
 
 // SetClock is for token cache tests.
 func (c *ClientCredentials) SetClock(f func() time.Time) { c.now = f }
+
+// LoadedCert runs the reloader once and returns the certificate it serves.
+func (c *Client) LoadedCert() (*tls.Certificate, error) { return c.certs.get() }
