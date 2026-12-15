@@ -243,6 +243,42 @@ func (s *Store) Open(ctx context.Context) ([]Payment, error) {
 	return out, rows.Err()
 }
 
+// Expired returns the settled payments that are past their method's return
+// window (at once, for a method with none) and still have an open budget charge.
+// It is the other side of Open: what Open still watches for a return is not here.
+func (s *Store) Expired(ctx context.Context) ([]Payment, error) {
+	now := s.at()
+	var args []any
+	var past []string
+	for _, m := range Methods() {
+		args = append(args, string(m), now.Add(-m.ReturnWindow()))
+		past = append(past, fmt.Sprintf("(method=$%d AND sent_at <= $%d)", len(args)-1, len(args)))
+	}
+	rows, err := s.pool.Query(ctx, `SELECT `+cols+` FROM bank_payments p
+		WHERE state='settled' AND (`+strings.Join(past, " OR ")+`)
+		  AND EXISTS (SELECT 1 FROM budget_charges c WHERE c.hold_id = p.hold_id AND c.status = 'open')
+		ORDER BY created_at, id`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Payment
+	for rows.Next() {
+		p, err := scan(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// chargeOpen reports whether the hold's budget charge is still open.
+func (s *Store) chargeOpen(ctx context.Context, tx pgx.Tx, holdID string) (open bool, err error) {
+	err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM budget_charges WHERE hold_id=$1 AND status='open')`, holdID).Scan(&open)
+	return open, err
+}
+
 // Events returns a payment's chain in order.
 func (s *Store) Events(ctx context.Context, id string) ([]Event, error) {
 	rows, err := s.pool.Query(ctx, `SELECT payment_id, seq, from_state, to_state, actor, detail, at FROM bank_payment_events WHERE payment_id=$1 ORDER BY seq`, id)
