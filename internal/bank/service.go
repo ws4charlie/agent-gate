@@ -216,6 +216,12 @@ func (s *Service) effect(ctx context.Context, tx pgx.Tx, p *Payment, to State, c
 	switch to {
 	case Sent:
 		return s.debit(ctx, tx, p)
+	case Settled:
+		// A method with no return window is final once settled. One with a
+		// window is closed later, by closeExpired.
+		if p.Method.ReturnWindow() <= 0 {
+			return s.closeSpent(ctx, tx, *p)
+		}
 	case Cancelled, Failed, Refused:
 		if p.HoldID == "" {
 			return nil
@@ -289,6 +295,60 @@ func (s *Service) closeCharge(ctx context.Context, tx pgx.Tx, p Payment) error {
 		return nil
 	}
 	return s.Charges.CloseChargeTx(ctx, tx, p.HoldID, 0)
+}
+
+// closeSpent closes the charge of a payment that can no longer come back, at
+// what was paid: the spend stays in the windows and nothing can free it.
+func (s *Service) closeSpent(ctx context.Context, tx pgx.Tx, p Payment) error {
+	if s.Charges == nil || p.HoldID == "" {
+		return nil
+	}
+	return s.Charges.CloseChargeTx(ctx, tx, p.HoldID, p.Amount)
+}
+
+// errNothingToClose aborts closeExpired's transaction: another pass got there first.
+var errNothingToClose = errors.New("bank: the charge is already closed")
+
+// closeExpired closes the charges of settled payments whose return window has
+// passed, which is when Open stops returning them. It also closes the charges
+// left open by versions that never closed one. The close and its note in the
+// chain commit together.
+func (s *Service) closeExpired(ctx context.Context) error {
+	if s.Charges == nil {
+		return nil
+	}
+	ps, err := s.Store.Expired(ctx)
+	if err != nil {
+		return err
+	}
+	for _, p := range ps {
+		if ctx.Err() != nil {
+			break
+		}
+		_, err := s.Store.NoteWith(ctx, p.ID, "gate", map[string]any{"budget_charge": "closed at the amount paid: the payment can no longer come back"}, Change{},
+			func(ctx context.Context, tx pgx.Tx, row *Payment) error {
+				// The row is locked now: a return may have got in since the list was read.
+				if row.State != Settled {
+					return errNothingToClose
+				}
+				if open, err := s.Store.chargeOpen(ctx, tx, row.HoldID); err != nil {
+					return err
+				} else if !open {
+					return errNothingToClose
+				}
+				if err := s.closeSpent(ctx, tx, *row); err != nil {
+					return err
+				}
+				if s.FaultAfterMoney != nil {
+					return s.FaultAfterMoney(row.State)
+				}
+				return nil
+			})
+		if err != nil && !errors.Is(err, errNothingToClose) {
+			s.log().Warn("bank: closing the budget charge", "payment", p.ID, "err", err)
+		}
+	}
+	return nil
 }
 
 // Hold reserves the payment's money and records the hold on the payment in one
@@ -543,7 +603,8 @@ func reviewsDetail(rs []Review) []map[string]string {
 	return out
 }
 
-// Poll makes one pass over the payments that are not final.
+// Poll makes one pass over the payments that are not final, then closes the
+// budget charges of those that can no longer come back.
 func (s *Service) Poll(ctx context.Context) (int, error) {
 	open, err := s.Store.Open(ctx)
 	if err != nil {
@@ -562,7 +623,7 @@ func (s *Service) Poll(ctx context.Context) (int, error) {
 			changed++
 		}
 	}
-	return changed, nil
+	return changed, s.closeExpired(ctx)
 }
 
 func (s *Service) step(ctx context.Context, p Payment) (Payment, error) {
