@@ -36,7 +36,7 @@ The same `idempotency_key` is one payment. The same key with another method or p
 
 A status Gate does not know is logged and the state is kept. Gate keeps watching a settled ACH for five days, the time an ACH return can take. A settled wire is not watched.
 
-Once a payment can no longer come back (an ACH after those five days, a wire or RTP once settled), Gate closes its budget charge at the amount paid. The spend stays counted and nothing can free it.
+Once a payment can no longer come back (an ACH after those five days, a wire or RTP once settled), Gate closes its budget charge at the amount paid. The spend stays counted and nothing can free it. An RTP that was sent but never posted, whose alarm is older than 24 hours, is closed the same way, because Gate stops watching it then.
 
 ## Wire
 

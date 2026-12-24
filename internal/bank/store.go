@@ -210,12 +210,15 @@ func (s *Store) List(ctx context.Context, limit int) ([]Payment, error) {
 	return out, rows.Err()
 }
 
+// alarmDropAfter is how long after it was sent a payment that has an alarm is still polled.
+const alarmDropAfter = 24 * time.Hour
+
 // Open returns the payments the poller still has to look at: not final, and a settled one only
 // while a bad ending (an ACH return) or an alarm (RTP) is still possible for its method. A sent
 // payment that has an alarm is dropped once its alarm window has passed.
 func (s *Store) Open(ctx context.Context) ([]Payment, error) {
 	now := s.at()
-	args := []any{now.Add(-24 * time.Hour)}
+	args := []any{now.Add(-alarmDropAfter)}
 	q := `SELECT ` + cols + ` FROM bank_payments
 		WHERE state IN ('received','awaiting_gate_approval','awaiting_bank_approval','bank_approved')
 		   OR (state='sent' AND NOT (alarm <> '' AND sent_at < $1))`
@@ -246,6 +249,8 @@ func (s *Store) Open(ctx context.Context) ([]Payment, error) {
 // Expired returns the settled payments that are past their method's return
 // window (at once, for a method with none) and still have an open budget charge.
 // It is the other side of Open: what Open still watches for a return is not here.
+// An irrevocable payment (RTP) that Open dropped while still sent (alarmed, past
+// alarmDropAfter) is here too: it never posted, and no later poll will reach it.
 func (s *Store) Expired(ctx context.Context) ([]Payment, error) {
 	now := s.at()
 	var args []any
@@ -254,8 +259,16 @@ func (s *Store) Expired(ctx context.Context) ([]Payment, error) {
 		args = append(args, string(m), now.Add(-m.ReturnWindow()))
 		past = append(past, fmt.Sprintf("(method=$%d AND sent_at <= $%d)", len(args)-1, len(args)))
 	}
+	where := `state='settled' AND (` + strings.Join(past, " OR ") + `)`
+	for _, m := range Methods() {
+		if m.Irrevocable() {
+			args = append(args, string(m))
+			where = fmt.Sprintf("(%s) OR (state='sent' AND method=$%d AND alarm <> '' AND sent_at < $%d)", where, len(args), len(args)+1)
+			args = append(args, now.Add(-alarmDropAfter))
+		}
+	}
 	rows, err := s.pool.Query(ctx, `SELECT `+cols+` FROM bank_payments p
-		WHERE state='settled' AND (`+strings.Join(past, " OR ")+`)
+		WHERE (`+where+`)
 		  AND EXISTS (SELECT 1 FROM budget_charges c WHERE c.hold_id = p.hold_id AND c.status = 'open')
 		ORDER BY created_at, id`, args...)
 	if err != nil {
@@ -271,6 +284,12 @@ func (s *Store) Expired(ctx context.Context) ([]Payment, error) {
 		out = append(out, p)
 	}
 	return out, rows.Err()
+}
+
+// droppedSent reports whether a sent payment is one Open no longer returns and
+// can never come back: irrevocable, alarmed, past alarmDropAfter.
+func (s *Store) droppedSent(p Payment) bool {
+	return p.State == Sent && p.Method.Irrevocable() && p.Alarm != "" && p.SentAt != nil && p.SentAt.Before(s.at().Add(-alarmDropAfter))
 }
 
 // chargeOpen reports whether the hold's budget charge is still open.
