@@ -310,7 +310,9 @@ func (s *Service) closeSpent(ctx context.Context, tx pgx.Tx, p Payment) error {
 var errNothingToClose = errors.New("bank: the charge is already closed")
 
 // closeExpired closes the charges of settled payments whose return window has
-// passed, which is when Open stops returning them. It also closes the charges
+// passed, which is when Open stops returning them, and of an RTP that Open
+// dropped while it was still sent (it never posted). Both close at the amount:
+// the money may have left, so it stays counted. It also closes the charges
 // left open by versions that never closed one. The close and its note in the
 // chain commit together.
 func (s *Service) closeExpired(ctx context.Context) error {
@@ -328,7 +330,7 @@ func (s *Service) closeExpired(ctx context.Context) error {
 		_, err := s.Store.NoteWith(ctx, p.ID, "gate", map[string]any{"budget_charge": "closed at the amount paid: the payment can no longer come back"}, Change{},
 			func(ctx context.Context, tx pgx.Tx, row *Payment) error {
 				// The row is locked now: a return may have got in since the list was read.
-				if row.State != Settled {
+				if row.State != Settled && !s.Store.droppedSent(*row) {
 					return errNothingToClose
 				}
 				if open, err := s.Store.chargeOpen(ctx, tx, row.HoldID); err != nil {

@@ -273,3 +273,121 @@ func TestBankBackfillClosesOnlyPastWindow(t *testing.T) {
 	b.wantCharge(young, "open", 10*usd)
 	b.wantCharge(waiting, "open", 10*usd)
 }
+
+// ---- G11: an RTP that never posts ----
+
+// rtpSent files an RTP, has the bank send it (not posted) and, when alarm is set,
+// reports it failed after it was sent: an alarm, no state change, no refund.
+func (b *bankEnv) rtpSent(amount, key string, alarm bool) string {
+	b.t.Helper()
+	b.rtpTools()
+	code, m := b.payRTP(amount, key)
+	if code != http.StatusAccepted {
+		b.t.Fatalf("%d %v", code, m)
+	}
+	id := m["payment_id"].(string)
+	b.fake.SetRequest("req-1", bank.ReqApproved)
+	b.fake.SetTxn("req-1", bank.TxnSent, false)
+	b.poll()
+	if alarm {
+		b.fake.SetTxn("req-1", bank.TxnFailed, false)
+		b.poll()
+		if p := b.payment(id); p.State != bank.Sent || p.Alarm != "after_sent" {
+			b.t.Fatalf("setup: %s alarm %q", p.State, p.Alarm)
+		}
+	}
+	return id
+}
+
+func TestBankDroppedRTPChargeClosesAtAmount(t *testing.T) {
+	b := newBankEnv(t)
+	start := time.Now()
+	clock(b, start, 0)
+	id := b.rtpSent("30", "k", true)
+	before := b.windows()
+	audit := len(b.auditStatuses(id))
+
+	clock(b, start, 24*time.Hour-time.Second) // still polled: stays open
+	b.poll()
+	b.wantCharge(id, "open", 30*usd)
+
+	clock(b, start, 24*time.Hour+time.Second)
+	b.poll()
+	b.wantCharge(id, "closed", 30*usd)
+	if got := b.payment(id).State; got != bank.Sent {
+		t.Fatalf("state %s", got)
+	}
+	if b.closeNotes(id) != 1 || len(b.auditStatuses(id)) != audit+1 {
+		t.Fatalf("notes %d, audit %d (was %d)", b.closeNotes(id), len(b.auditStatuses(id)), audit)
+	}
+	var cost int64
+	if err := b.pool.QueryRow(context.Background(), `SELECT cost_nanos FROM audit_events WHERE request_id=$1 ORDER BY id DESC LIMIT 1`, "bank:"+id).Scan(&cost); err != nil || cost != 0 {
+		t.Fatalf("last audit row cost %d %v", cost, err)
+	}
+	b.poll()
+	b.poll()
+	if b.closeNotes(id) != 1 || b.windows() != before {
+		t.Fatalf("a later pass changed something: notes %d, windows %s", b.closeNotes(id), b.windows())
+	}
+	b.wantCharge(id, "closed", 30*usd)
+}
+
+// A sent RTP with no alarm is still watched, however old: it can still post.
+func TestBankSentRTPWithoutAlarmStaysOpen(t *testing.T) {
+	b := newBankEnv(t)
+	start := time.Now()
+	clock(b, start, 0)
+	id := b.rtpSent("30", "k", false)
+	clock(b, start, 30*day)
+	b.poll()
+	b.wantCharge(id, "open", 30*usd)
+}
+
+// After the close the payment is not polled; if something still moves it to
+// settled, nothing is closed or counted twice.
+func TestBankLateSettleAfterDroppedCloseChangesNothing(t *testing.T) {
+	b := newBankEnv(t)
+	start := time.Now()
+	clock(b, start, 0)
+	id := b.rtpSent("30", "k", true)
+	clock(b, start, 25*time.Hour)
+	b.poll()
+	b.wantCharge(id, "closed", 30*usd)
+	before := b.windows()
+	if _, err := b.svc.Move(context.Background(), b.payment(id), bank.Settled, "mercury", nil, bank.Change{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := b.payment(id).State; got != bank.Settled {
+		t.Fatalf("state %s", got)
+	}
+	b.wantCharge(id, "closed", 30*usd)
+	b.poll()
+	if b.windows() != before || b.closeNotes(id) != 1 {
+		t.Fatalf("windows %s notes %d", b.windows(), b.closeNotes(id))
+	}
+	// and a close at 0 after all of it is still a no-op
+	if err := b.svc.Charges.(*agents.Store).CloseCharge(context.Background(), b.payment(id).HoldID, 0); err != nil {
+		t.Fatal(err)
+	}
+	b.wantCharge(id, "closed", 30*usd)
+}
+
+func TestBankDroppedRTPCloseIsAtomic(t *testing.T) {
+	b := newBankEnv(t)
+	start := time.Now()
+	clock(b, start, 0)
+	id := b.rtpSent("30", "k", true)
+	clock(b, start, 25*time.Hour)
+	b.svc.FaultAfterMoney = func(bank.State) error { return errors.New("crash after the close") }
+	b.poll()
+	b.wantCharge(id, "open", 30*usd)
+	if b.closeNotes(id) != 0 {
+		t.Fatal("the note survived the crash")
+	}
+	b.svc.FaultAfterMoney = nil
+	b.poll()
+	b.wantCharge(id, "closed", 30*usd)
+	if b.closeNotes(id) != 1 {
+		t.Fatalf("notes %d", b.closeNotes(id))
+	}
+}
