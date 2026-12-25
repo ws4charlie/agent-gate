@@ -58,6 +58,9 @@ spec:
             {{- with include "agentgate.rpcEnv" . }}
             {{- . | nindent 12 }}
             {{- end }}
+            {{- with include "agentgate.mainnetEnv" (dict "ctx" . "network" $p.network) }}
+            {{- . | nindent 12 }}
+            {{- end }}
             {{- with $p.facilitatorKey.existingSecret }}
             - name: AG_FACILITATOR_KEY
               valueFrom:

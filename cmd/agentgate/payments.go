@@ -22,7 +22,6 @@ import (
 
 	ecommon "github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
-	"github.com/ethereum/go-ethereum/ethclient"
 
 	"github.com/ws4charlie/agent-gate/internal/gatecred"
 	"github.com/ws4charlie/agent-gate/internal/ledger"
@@ -37,14 +36,15 @@ import (
 // PaymentsFile is the JSON the gateway reads with --payments / $AG_PAYMENTS.
 // Absent file: the payments route is off.
 type PaymentsFile struct {
-	Network string            `json:"network"` // required: sim | anvil | base-sepolia
+	Network string            `json:"network"` // required: sim | anvil | base-sepolia | base (needs AG_ALLOW_MAINNET=1)
 	Tools   map[string]string `json:"tools"`   // tool name -> URL
 	// ChainQueryURL (sim only): base URL of the paid tool, which hosts the
 	// simulated chain; the reconciler asks it whether an authorization was used.
-	// On anvil and base-sepolia the reconciler reads the node over $AG_RPC_URL instead.
+	// On every other network the reconciler reads the node over $AG_RPC_URL instead.
 	ChainQueryURL string `json:"chain_query_url"`
 	// MaxTxUSD is the wallet's per-transaction cap (default $1). It is checked
-	// inside the wallet, after and independent of policy.
+	// inside the wallet, after and independent of policy. On base it is
+	// required and at most $0.05 (x402.MainnetMaxTx).
 	MaxTxUSD string `json:"max_tx_usd"`
 }
 
@@ -62,24 +62,52 @@ func readPaymentsFile(path string) (PaymentsFile, error) {
 	if err := checkNetwork(f.Network); err != nil {
 		return f, err
 	}
+	if f.Network == x402.NameBase { // elsewhere loadPayments checks it, as it always did
+		if _, err := f.maxTx(); err != nil {
+			return f, err
+		}
+	}
 	return f, nil
 }
 
-// checkNetwork refuses an empty or unknown network. There is no default: an
+// maxTx is the signer's own cap from max_tx_usd, independent of every agent's
+// policy; 0 when unset (the signer's default applies), which base refuses.
+func (f PaymentsFile) maxTx() (money.Nanos, error) {
+	var maxTx money.Nanos
+	if f.MaxTxUSD != "" {
+		n, err := money.FromUSD(f.MaxTxUSD)
+		if err != nil || n <= 0 {
+			return 0, fmt.Errorf("payments config: max_tx_usd: %q is not a positive USD amount", f.MaxTxUSD)
+		}
+		maxTx = n
+	}
+	if f.Network == x402.NameBase && (maxTx == 0 || maxTx > x402.MainnetMaxTx) {
+		return 0, fmt.Errorf("payments config: max_tx_usd: base needs a cap above 0 and at most %s USD, got %q", x402.MainnetMaxTx, f.MaxTxUSD)
+	}
+	return maxTx, nil
+}
+
+// checkNetwork refuses an empty or unknown network, and base (mainnet) unless
+// it is switched on. There is no default: an
 // empty network once meant the simulated chain, which a real deployment must
 // never fall into by leaving the setting out.
 func checkNetwork(network string) error {
 	switch network {
 	case "sim", x402.NetworkAnvil, "base-sepolia":
 		return nil
+	case x402.NameBase:
+		if err := x402.CheckMainnetAllowed(); err != nil {
+			return fmt.Errorf("payments config: %w", err)
+		}
+		return nil
 	case "":
 		return errors.New(`payments config: "network" is required: sim, anvil or base-sepolia`)
 	}
-	return fmt.Errorf(`payments config: "network" is %q: want sim, anvil or base-sepolia`, network)
+	return fmt.Errorf(`payments config: "network" is %q: want sim, anvil or base-sepolia, or base with %s=1`, network, x402.EnvAllowMainnet)
 }
 
 // Signer selection follows the network, and no setting can change it: on a
-// real chain (anvil, base-sepolia) only QuorumVault signs; on the in-process
+// real chain (anvil, base-sepolia, base) only QuorumVault signs; on the in-process
 // simulated chain the gateway signs with a throw-away key it makes at start.
 const (
 	EnvVaultAudience      = "AG_VAULT_AUDIENCE"
@@ -106,19 +134,15 @@ func refuseRetiredEnv() error {
 const vaultErr = "x402 signer (QuorumVault)"
 
 // loadPayments builds the signer. reported is the chain id the anvil node
-// reported at start-up (anvilChainID); sim and base-sepolia take 0.
+// reported at start-up (anvilChainID); every other network takes 0.
 func loadPayments(f PaymentsFile, reported uint64) (*server.Payments, error) {
 	chainID, err := chainIDFor(f.Network, reported)
 	if err != nil {
 		return nil, err
 	}
-	var maxTx money.Nanos
-	if f.MaxTxUSD != "" { // the signer's own cap, independent of every agent's policy
-		n, err := money.FromUSD(f.MaxTxUSD)
-		if err != nil || n <= 0 {
-			return nil, fmt.Errorf("payments config: max_tx_usd: %q is not a positive USD amount", f.MaxTxUSD)
-		}
-		maxTx = n
+	maxTx, err := f.maxTx()
+	if err != nil {
+		return nil, err
 	}
 	if f.Network == "sim" {
 		key, err := crypto.GenerateKey() // lives in this process only; never read from env or file
@@ -181,7 +205,7 @@ func loadVaultSigner(chainID uint64) (*wallet.VaultSigner, error) {
 		return nil, fmt.Errorf("%s: Gate credential key (%s, %s): %w", vaultErr, gatecred.EnvKeyFile, gatecred.EnvKid, err)
 	}
 	return wallet.NewVaultSigner(wallet.VaultConfig{Client: client, CredKey: key, Audience: strings.TrimSpace(os.Getenv(EnvVaultAudience)),
-		WalletID: cfg.WalletID, From: ecommon.HexToAddress(addr), ChainID: chainID, TTL: ttl})
+		WalletID: cfg.WalletID, From: ecommon.HexToAddress(addr), ChainID: chainID, AllowMainnet: x402.MainnetAllowed(), TTL: ttl})
 }
 
 // setPolicyVersion fills pay.PolicyVersion when the signer is Vault, the only
@@ -265,7 +289,7 @@ func startPayments(ctx context.Context, f PaymentsFile) (*server.Payments, ledge
 }
 
 // chainReader is the read-only view of the chain: the simulated one over HTTP,
-// the anvil node, or Base Sepolia over $AG_RPC_URL. It holds no key.
+// the anvil node, or Base Sepolia or Base mainnet over $AG_RPC_URL. It holds no key.
 // The chain id it returns is the one the node reported (sim: 1337).
 func chainReader(ctx context.Context, f PaymentsFile) (x402.AuthReader, uint64, error) {
 	var r x402.AuthReader
@@ -283,35 +307,49 @@ func chainReader(ctx context.Context, f PaymentsFile) (x402.AuthReader, uint64, 
 			return nil, 0, err
 		}
 		r, id = &x402.EthChain{Client: n.Client}, n.ChainID // read-only use: no facilitator key
-	case "base-sepolia":
+	case "base-sepolia", x402.NameBase:
+		want, err := chainIDFor(f.Network, 0) // base: refused here too without the switch
+		if err != nil {
+			return nil, 0, err
+		}
 		rpc := os.Getenv("AG_RPC_URL")
 		if rpc == "" {
-			return nil, 0, errors.New("payments config: base-sepolia needs AG_RPC_URL for the reconciler")
+			return nil, 0, fmt.Errorf("payments config: %s needs AG_RPC_URL for the reconciler", f.Network)
 		}
-		cl, err := ethclient.DialContext(ctx, rpc)
+		cl, err := dialChain(ctx, rpc, want)
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, fmt.Errorf("payments config: %w", err)
 		}
-		bid, err := cl.ChainID(ctx)
-		if err != nil {
-			return nil, 0, err
-		}
-		if bid.Uint64() != x402.BaseSepoliaChainID {
-			return nil, 0, fmt.Errorf("payments config: RPC reports chain id %s, want %d", bid, x402.BaseSepoliaChainID)
-		}
-		r, id = &x402.EthChain{Client: cl}, x402.BaseSepoliaChainID // read-only use: no facilitator key
+		r, id = &x402.EthChain{Client: cl}, want // read-only use: no facilitator key
 	default:
 		return nil, 0, fmt.Errorf("unknown network %q", f.Network)
 	}
 	return r, id, nil
 }
 
+// dialChain connects to a public chain's node and refuses one that reports
+// any chain id but want. Its errors never print the URL, which carries a key.
+func dialChain(ctx context.Context, rpc string, want uint64) (x402.Client, error) {
+	cl, err := x402.DialRPC(ctx, rpc)
+	if err != nil {
+		return nil, fmt.Errorf("RPC: %w", err)
+	}
+	id, err := cl.ChainID(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("RPC: chain id: %w", err)
+	}
+	if !id.IsUint64() || id.Uint64() != want {
+		return nil, fmt.Errorf("RPC reports chain id %s, want %d", id, want)
+	}
+	return cl, nil
+}
+
 // chainIDFor is the chain id a network signs on, and so the 402's network,
-// the EIP-712 domain and the Gate credential's chain. sim and base-sepolia
-// are fixed (1337, 84532). anvil is a private local chain: its id is the one
+// the EIP-712 domain and the Gate credential's chain. sim, base-sepolia
+// and base are fixed (1337, 84532, 8453), and base needs AG_ALLOW_MAINNET=1. anvil is a private local chain: its id is the one
 // the node reports (reported, from anvilChainID), and it must be 31337.
-// reported is 0 when no node was asked; for base-sepolia anything else but
-// 84532 is refused.
+// reported is 0 when no node was asked; for base-sepolia and base
+// anything else but their own id is refused.
 func chainIDFor(network string, reported uint64) (uint64, error) {
 	switch network {
 	case "sim":
@@ -321,13 +359,21 @@ func chainIDFor(network string, reported uint64) (uint64, error) {
 			return 0, fmt.Errorf("payments config: RPC reports chain id %d, want %d", reported, x402.BaseSepoliaChainID)
 		}
 		return x402.BaseSepoliaChainID, nil
+	case x402.NameBase:
+		if err := x402.CheckMainnetAllowed(); err != nil {
+			return 0, fmt.Errorf("payments config: %w", err)
+		}
+		if reported != 0 && reported != x402.BaseChainID {
+			return 0, fmt.Errorf("payments config: RPC reports chain id %d, want %d", reported, x402.BaseChainID)
+		}
+		return x402.BaseChainID, nil
 	case x402.NetworkAnvil:
 		if err := x402.CheckAnvilChainID(reported); err != nil {
 			return 0, fmt.Errorf("payments config: %w", err)
 		}
 		return reported, nil
 	}
-	return 0, fmt.Errorf("unknown network %q (want sim, anvil or base-sepolia)", network)
+	return 0, fmt.Errorf("unknown network %q (want sim, anvil, base-sepolia or base)", network)
 }
 
 // anvilChainID asks the anvil node ($AG_RPC_URL or http://127.0.0.1:8545)
@@ -361,14 +407,31 @@ func anvilToken(ctx context.Context, chain *x402.EthChain, addr string, cfg *x40
 	return d.Contract, nil
 }
 
+// checkPayTo refuses, on Base mainnet, a payee that is the wallet Gate pays
+// from, when this process knows that address: the money would never leave it.
+func checkPayTo(payTo ecommon.Address) error {
+	addr := strings.TrimSpace(os.Getenv(EnvVaultWalletAddress))
+	if addr == "" {
+		return nil
+	}
+	if !ecommon.IsHexAddress(addr) {
+		return fmt.Errorf("paidtool: %s is not a 0x address", EnvVaultWalletAddress)
+	}
+	if ecommon.HexToAddress(addr) == payTo {
+		return fmt.Errorf("paidtool: --pay-to is the wallet Gate pays from (%s); on base use a separate address", EnvVaultWalletAddress)
+	}
+	return nil
+}
+
 // paidtoolCmd runs the paid endpoint. `--network sim` (default) runs an
 // in-process simulated chain and needs nothing else. `--network base-sepolia`
 // needs $AG_RPC_URL and $AG_FACILITATOR_KEY (a key funded with Base Sepolia ETH
-// for gas); it is built but not run by the hands (PLAN hard rule 4).
+// for gas). `--network base` is Base mainnet: it needs the same two, and
+// AG_ALLOW_MAINNET=1.
 func paidtoolCmd(ctx context.Context, args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("paidtool", flag.ContinueOnError)
 	listen := fs.String("listen", "127.0.0.1:9402", "listen address")
-	network := fs.String("network", "sim", "sim | anvil | base-sepolia")
+	network := fs.String("network", "sim", "sim | anvil | base-sepolia | base (Base mainnet; needs $"+x402.EnvAllowMainnet+"=1)")
 	payTo := fs.String("pay-to", "", "address that receives payment (required)")
 	scraperCache := fs.String("litescraper-cache", "", "directory of recorded LiteScraper results; a new search is saved there")
 	scraperReplay := fs.Bool("litescraper-replay", false, "answer only from --litescraper-cache and never call Firecrawl")
@@ -441,29 +504,47 @@ func paidtoolCmd(ctx context.Context, args []string, stdout io.Writer) error {
 				return err
 			}
 		}
-	case "base-sepolia":
+	case "base-sepolia", x402.NameBase:
+		mainnet := *network == x402.NameBase
+		if mainnet {
+			if err := x402.CheckMainnetAllowed(); err != nil {
+				return fmt.Errorf("paidtool: %w", err)
+			}
+			if err := checkPayTo(cfg.PayTo); err != nil {
+				return err
+			}
+		}
 		rpc, fkey := os.Getenv("AG_RPC_URL"), strings.TrimPrefix(strings.TrimSpace(os.Getenv("AG_FACILITATOR_KEY")), "0x")
 		if rpc == "" || fkey == "" {
-			return errors.New("paidtool: base-sepolia needs AG_RPC_URL and AG_FACILITATOR_KEY (a Base Sepolia key funded with ETH for gas)")
+			return fmt.Errorf("paidtool: %s needs AG_RPC_URL and AG_FACILITATOR_KEY (a key funded with ETH on that chain for gas)", *network)
 		}
 		var k *ecdsa.PrivateKey
 		k, err := crypto.HexToECDSA(fkey)
 		if err != nil {
 			return errors.New("paidtool: AG_FACILITATOR_KEY is not a hex private key")
 		}
-		cl, err := ethclient.DialContext(ctx, rpc)
+		want, err := chainIDFor(*network, 0)
 		if err != nil {
-			return err
+			return fmt.Errorf("paidtool: %w", err)
 		}
-		id, err := cl.ChainID(ctx)
+		cl, err := dialChain(ctx, rpc, want) // never settle on any other chain
 		if err != nil {
-			return err
+			return fmt.Errorf("paidtool: %w", err)
 		}
-		if id.Uint64() != x402.BaseSepoliaChainID { // never settle on any other chain
-			return fmt.Errorf("paidtool: RPC reports chain id %s, want %d", id, x402.BaseSepoliaChainID)
+		chain := &x402.EthChain{Client: cl, Facilitator: k}
+		cfg.Network, cfg.Token, cfg.Chain = x402.NetworkBaseSepolia, ecommon.HexToAddress(x402.USDCBaseSepolia), chain
+		if mainnet {
+			cfg.Network, cfg.Token = x402.NetworkBase, ecommon.HexToAddress(x402.USDCBase)
+			// Mainnet USDC's EIP-712 name is not the testnet token's. Take it
+			// from the contract, which also proves the domain is the one its
+			// DOMAIN_SEPARATOR() verifies; it goes in the 402's extra, and
+			// that is what the gateway asks Vault to sign.
+			d, err := chain.TokenDomain(ctx, cfg.Token)
+			if err != nil {
+				return fmt.Errorf("paidtool: USDC on base: %w", err)
+			}
+			cfg.TokenName, cfg.TokenVersion = d.Name, d.Version
 		}
-		cfg.Network, cfg.Token = x402.NetworkBaseSepolia, ecommon.HexToAddress(x402.USDCBaseSepolia)
-		cfg.Chain = &x402.EthChain{Client: cl, Facilitator: k}
 	default:
 		return fmt.Errorf("paidtool: unknown network %q", *network)
 	}

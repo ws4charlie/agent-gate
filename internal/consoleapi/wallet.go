@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"math/big"
 	"net/http"
-	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -26,9 +25,12 @@ import (
 // the chain for GET /console/v1/wallet and the overview's low_balance alert.
 // The wallet is Gate's, not an account's: no Vault endpoint is called.
 type WalletConfig struct {
-	ChainID uint64         // 84532 (Base Sepolia) or 31337 (a local anvil)
-	Address common.Address // the wallet Gate pays from
-	USDC    common.Address // the token Gate pays with
+	ChainID uint64 // 84532 (Base Sepolia), 31337 (a local anvil) or, with AllowMainnet, 8453 (Base)
+	// AllowMainnet is x402.MainnetAllowed, passed in by the caller; without
+	// it 8453 is refused.
+	AllowMainnet bool
+	Address      common.Address // the wallet Gate pays from
+	USDC         common.Address // the token Gate pays with
 	// RPCURL is the chain's JSON-RPC endpoint. It may carry a provider key,
 	// so it is never logged or returned: errors are scrubbed of it.
 	RPCURL string
@@ -53,7 +55,10 @@ const (
 )
 
 func (c *WalletConfig) check() error {
-	if c.ChainID != x402.BaseSepoliaChainID && c.ChainID != x402.AnvilChainID {
+	if c.ChainID == x402.BaseChainID && !c.AllowMainnet {
+		return fmt.Errorf("console-api: wallet: chain id %d is Base mainnet and needs %s=1", c.ChainID, x402.EnvAllowMainnet)
+	}
+	if c.ChainID != x402.BaseSepoliaChainID && c.ChainID != x402.AnvilChainID && c.ChainID != x402.BaseChainID {
 		return fmt.Errorf("console-api: wallet: chain id %d: want %d (Base Sepolia) or %d (anvil)", c.ChainID, x402.BaseSepoliaChainID, x402.AnvilChainID)
 	}
 	if c.Address == (common.Address{}) || c.USDC == (common.Address{}) {
@@ -135,44 +140,8 @@ func (c *rpcChain) read(ctx context.Context) (chainRead, error) {
 	return chainRead{ChainID: ci.Uint64(), USDC: new(big.Int).SetBytes(out), Wei: (*big.Int)(&wei)}, nil
 }
 
-// scrubURL is an error's text without the RPC URL: a transport error names
-// the URL it failed on, and a provider's URL carries its API key.
-func scrubURL(err error, raw string) string {
-	var ue *url.Error
-	if errors.As(err, &ue) {
-		err = fmt.Errorf("%s: %w", ue.Op, ue.Err)
-	}
-	msg := err.Error()
-	if raw != "" {
-		msg = strings.ReplaceAll(msg, raw, "[rpc url]")
-		if u, perr := url.Parse(raw); perr == nil {
-			if u.Path != "" && u.Path != "/" {
-				msg = strings.ReplaceAll(msg, u.Path, "/[redacted]")
-			}
-			if u.RawQuery != "" {
-				msg = strings.ReplaceAll(msg, u.RawQuery, "[redacted]")
-			}
-			if u.User != nil { // user:key@host: the key, and the name too
-				if pw, ok := u.User.Password(); ok && pw != "" {
-					msg = strings.ReplaceAll(msg, pw, "[redacted]")
-				}
-				for _, s := range []string{u.User.String(), u.User.Username()} {
-					if s != "" {
-						msg = strings.ReplaceAll(msg, s, "[redacted]")
-					}
-				}
-			}
-			// A dial error names host:port; some providers put an account
-			// name in the host. Nothing of the URL is logged.
-			for _, h := range []string{u.Host, u.Hostname()} {
-				if h != "" {
-					msg = strings.ReplaceAll(msg, h, "[rpc host]")
-				}
-			}
-		}
-	}
-	return msg
-}
+// scrubURL is an error's text without the RPC URL.
+func scrubURL(err error, raw string) string { return x402.ScrubURL(err, raw) }
 
 // walletSnap is one good read, converted.
 type walletSnap struct {

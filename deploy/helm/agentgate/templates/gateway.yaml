@@ -88,6 +88,9 @@ spec:
             {{- end }}
             {{- if .Values.payments.enabled }}
             - {name: AG_PAYMENTS, value: /etc/agentgate/config/payments.json}
+            {{- with include "agentgate.mainnetEnv" (dict "ctx" . "network" .Values.payments.network) }}
+            {{- . | nindent 12 }}
+            {{- end }}
             {{- end }}
             {{- if $vault }}
             {{- $v := .Values.vault }}

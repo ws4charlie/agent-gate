@@ -98,7 +98,7 @@ commands:
   report      --since 24h --by model|account|agent
   reconcile   close expired holds once
   prices      sync: refresh configs/prices.json from OpenRouter
-  paidtool    run the paid x402 endpoint (--network sim | anvil | base-sepolia)
+  paidtool    run the paid x402 endpoint (--network sim | anvil | base-sepolia | base)
   cedar       check DIR | shadow [--since 24h]: Cedar policies in shadow mode
   bank        list | show | simulate-return: Mercury ACH payments and their audit chain
   card        issue | register | list | purchases | unmatched | reconcile: Mercury cards and their spend

@@ -1,0 +1,31 @@
+# CI render: network base (Base mainnet, the small, capped pilot) with every
+# setting it requires. Placeholders only; nothing here can pay.
+database: {existingSecret: agentgate-db}
+chain: {rpcUrlSecret: {name: agentgate-rpc}}
+mainnet: {allow: true}
+payments:
+  enabled: true
+  network: base
+  maxTxUSD: "0.05"
+  paidtoolTools: [mcp/litescraper]
+vault:
+  url: https://core.example.invalid
+  walletId: 00000000-0000-4000-8000-000000000001
+  walletAddress: "0x0000000000000000000000000000000000000001"
+  tokenUrl: https://idp.example.invalid/token
+  clientId: agentgate
+  audience: quorumvault
+  existingSecret: agentgate-vault
+gateCred: {existingSecret: agentgate-gate-cred, kid: gate-test}
+consoleApi:
+  enabled: true
+  issuer: https://idp.example.invalid/realms/acme
+  audience: allowra-console-api
+  tenants: {acme: [00000000-0000-4000-8000-0000000000a1]}
+  origins: [https://console.example.invalid]
+  wallet: {enabled: true, tenants: [acme]}
+paidtool:
+  enabled: true
+  network: base
+  payTo: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
+  facilitatorKey: {existingSecret: agentgate-facilitator}

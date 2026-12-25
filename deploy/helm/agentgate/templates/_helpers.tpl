@@ -64,10 +64,24 @@ app.kubernetes.io/component: {{ .component }}
 http://{{ include "agentgate.paidtoolHost" . }}:{{ .Values.paidtool.port }}
 {{- end -}}
 
-{{/* "true" when QuorumVault signs: payments on a chain (anvil, base-sepolia).
+{{/* "true" when QuorumVault signs: payments on a chain (anvil, base-sepolia, base).
 On sim the gateway signs with a throw-away key; there is no other signer. */}}
 {{- define "agentgate.vault" -}}
-{{- if and .Values.payments.enabled (has .Values.payments.network (list "anvil" "base-sepolia")) -}}true{{- end -}}
+{{- if and .Values.payments.enabled (has .Values.payments.network (list "anvil" "base-sepolia" "base")) -}}true{{- end -}}
+{{- end -}}
+
+{{/* AG_ALLOW_MAINNET env entry for a pod on this network: only with
+mainnet.allow and network base. Call with (dict "ctx" . "network" <network>). */}}
+{{- define "agentgate.mainnetEnv" -}}
+{{- if and (eq .network "base") (eq (include "agentgate.mainnetAllowed" .ctx) "true") -}}
+- {name: AG_ALLOW_MAINNET, value: "1"}
+{{- end -}}
+{{- end -}}
+
+{{/* "true" only for the boolean true: --set-string mainnet.allow=true, "yes" or 1 do not count. */}}
+{{- define "agentgate.mainnetAllowed" -}}
+{{- $m := .Values.mainnet | default dict -}}
+{{- if and (kindIs "bool" $m.allow) $m.allow -}}true{{- end -}}
 {{- end -}}
 
 {{/* Fails the render on settings that cannot work. */}}
@@ -75,7 +89,7 @@ On sim the gateway signs with a throw-away key; there is no other signer. */}}
 {{- $_ := required "database.existingSecret is required (a Secret holding the Postgres URL)" .Values.database.existingSecret -}}
 {{- range $old := list "signer" "wallet" -}}
 {{- if hasKey $.Values $old -}}
-{{- fail (printf "%s was removed: the gateway signs on anvil and base-sepolia only through QuorumVault (the vault.* and gateCred.* values replace it) and on sim with a throw-away key; delete %s from your values" $old $old) -}}
+{{- fail (printf "%s was removed: the gateway signs on a chain only through QuorumVault (the vault.* and gateCred.* values replace it) and on sim with a throw-away key; delete %s from your values" $old $old) -}}
 {{- end -}}
 {{- end -}}
 {{- if and .Values.image.digest (not (regexMatch "^sha256:[0-9a-f]{64}$" .Values.image.digest)) -}}
@@ -84,10 +98,32 @@ On sim the gateway signs with a throw-away key; there is no other signer. */}}
 {{- if and .Values.chain.rpcUrl .Values.chain.rpcUrlSecret.name -}}
 {{- fail "set chain.rpcUrl or chain.rpcUrlSecret.name, not both" -}}
 {{- end -}}
-{{- $chains := list "anvil" "base-sepolia" -}}
+{{- $chains := list "anvil" "base-sepolia" "base" -}}
+{{- $payBase := and .Values.payments.enabled (eq .Values.payments.network "base") -}}
+{{- $toolBase := and .Values.paidtool.enabled (eq .Values.paidtool.network "base") -}}
+{{- if or $payBase $toolBase -}}
+{{- if ne (include "agentgate.mainnetAllowed" .) "true" -}}
+{{- fail "network base is Base mainnet, real money: it needs mainnet.allow=true (a boolean)" -}}
+{{- end -}}
+{{- if .Values.chain.rpcUrl -}}
+{{- fail "on network base set chain.rpcUrlSecret.name, not chain.rpcUrl: a mainnet RPC URL carries a provider key" -}}
+{{- end -}}
+{{- end -}}
+{{- if $payBase -}}
+{{- $cap := toString (.Values.payments.maxTxUSD | default "") -}}
+{{- if not (regexMatch "^[0-9]+([.][0-9]{1,9})?$" $cap) -}}
+{{- fail (printf "payments.maxTxUSD is required on network base: a USD amount above 0 and at most 0.05, got %q" $cap) -}}
+{{- end -}}
+{{- if or (le (float64 $cap) 0.0) (gt (float64 $cap) 0.05) -}}
+{{- fail (printf "payments.maxTxUSD on network base must be above 0 and at most 0.05, got %s" $cap) -}}
+{{- end -}}
+{{- end -}}
+{{- if and $toolBase .Values.paidtool.payTo .Values.vault.walletAddress (eq (lower (toString .Values.paidtool.payTo)) (lower (toString .Values.vault.walletAddress))) -}}
+{{- fail "paidtool.payTo must not be vault.walletAddress on network base: it is the wallet Gate pays from" -}}
+{{- end -}}
 {{- $needRPC := or (and .Values.payments.enabled (has .Values.payments.network $chains)) (and .Values.paidtool.enabled (has .Values.paidtool.network $chains)) -}}
 {{- if and $needRPC (not .Values.chain.rpcUrl) (not .Values.chain.rpcUrlSecret.name) -}}
-{{- fail "chain.rpcUrl or chain.rpcUrlSecret.name is required when payments.network or paidtool.network is anvil or base-sepolia" -}}
+{{- fail "chain.rpcUrl or chain.rpcUrlSecret.name is required when payments.network or paidtool.network is anvil or base-sepolia (on base: the Secret)" -}}
 {{- end -}}
 {{- if and .Values.paidtool.enabled .Values.payments.enabled .Values.payments.paidtoolTools (ne .Values.payments.network .Values.paidtool.network) -}}
 {{- fail (printf "payments.network (%s) and paidtool.network (%s) differ, but payments.paidtoolTools sends payments to this paid tool" .Values.payments.network .Values.paidtool.network) -}}
@@ -116,14 +152,14 @@ On sim the gateway signs with a throw-away key; there is no other signer. */}}
 {{- end -}}
 {{- if include "agentgate.consoleWallet" . -}}
 {{- if not (and .Values.payments.enabled (has .Values.payments.network $chains)) -}}
-{{- fail "consoleApi.wallet.enabled needs payments.enabled on anvil or base-sepolia: the wallet is the one Gate pays from" -}}
+{{- fail "consoleApi.wallet.enabled needs payments.enabled on anvil or base-sepolia (or base): the wallet is the one Gate pays from" -}}
 {{- end -}}
 {{- if not .Values.vault.walletAddress -}}
 {{- fail "consoleApi.wallet.enabled needs vault.walletAddress" -}}
 {{- end -}}
 {{- $usdc := .Values.consoleApi.wallet.usdc -}}
 {{- if and $usdc (ne .Values.payments.network "anvil") -}}
-{{- fail "consoleApi.wallet.usdc is for payments.network=anvil only (base-sepolia uses Circle's USDC)" -}}
+{{- fail "consoleApi.wallet.usdc is for payments.network=anvil only (base-sepolia and base use Circle's USDC)" -}}
 {{- end -}}
 {{- if and $usdc (not (regexMatch "^0x[0-9a-fA-F]{40}$" $usdc)) -}}
 {{- fail "consoleApi.wallet.usdc must be a 0x address" -}}
@@ -161,8 +197,8 @@ On sim the gateway signs with a throw-away key; there is no other signer. */}}
 {{- end -}}
 {{- end -}}
 {{- if .Values.payments.enabled -}}
-{{- if not (has .Values.payments.network (list "sim" "anvil" "base-sepolia")) -}}
-{{- fail "payments.network is required when payments.enabled: sim, anvil or base-sepolia" -}}
+{{- if not (has .Values.payments.network (list "sim" "anvil" "base-sepolia" "base")) -}}
+{{- fail "payments.network is required when payments.enabled: sim, anvil or base-sepolia (or base, with mainnet.allow)" -}}
 {{- end -}}
 {{- if and .Values.payments.paidtoolTools (not .Values.paidtool.enabled) -}}
 {{- fail "payments.paidtoolTools needs paidtool.enabled" -}}
@@ -178,16 +214,16 @@ On sim the gateway signs with a throw-away key; there is no other signer. */}}
 {{- fail (printf "vault.%s is required with payments on %s (only QuorumVault signs on a chain)" $k $.Values.payments.network) -}}
 {{- end -}}
 {{- end -}}
-{{- $_ := required "gateCred.existingSecret is required with payments on anvil or base-sepolia" .Values.gateCred.existingSecret -}}
-{{- $_ := required "gateCred.kid is required with payments on anvil or base-sepolia" .Values.gateCred.kid -}}
+{{- $_ := required "gateCred.existingSecret is required with payments on a chain (anvil, base-sepolia, base)" .Values.gateCred.existingSecret -}}
+{{- $_ := required "gateCred.kid is required with payments on a chain (anvil, base-sepolia, base)" .Values.gateCred.kid -}}
 {{- end -}}
 {{- if and .Values.gateway.cedarEnforce (not .Values.gateway.cedarPolicies) -}}
 {{- fail "gateway.cedarEnforce needs gateway.cedarPolicies" -}}
 {{- end -}}
 {{- if .Values.paidtool.enabled -}}
 {{- $_ := required "paidtool.payTo is required when paidtool.enabled" .Values.paidtool.payTo -}}
-{{- if and (eq .Values.paidtool.network "base-sepolia") (not .Values.paidtool.facilitatorKey.existingSecret) -}}
-{{- fail "paidtool.network=base-sepolia needs paidtool.facilitatorKey.existingSecret" -}}
+{{- if and (has .Values.paidtool.network (list "base-sepolia" "base")) (not .Values.paidtool.facilitatorKey.existingSecret) -}}
+{{- fail (printf "paidtool.network=%s needs paidtool.facilitatorKey.existingSecret" .Values.paidtool.network) -}}
 {{- end -}}
 {{- end -}}
 {{- if or (hasKey .Values.gateway.config "listen") (hasKey .Values.gateway.config "database_url") -}}
