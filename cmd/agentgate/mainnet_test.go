@@ -102,7 +102,11 @@ func facilitatorEnv(t *testing.T) {
 	t.Setenv("AG_FACILITATOR_KEY", ecommon.Bytes2Hex(crypto.FromECDSA(mustKey(t)))) // run-time key, holds nothing
 }
 
+// basePaidtool runs the paid tool on base. The deadline ends a tool that
+// starts where a refusal is expected: it then returns nil and the test fails.
 func basePaidtool(ctx context.Context, listen string) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	return paidtoolCmd(ctx, []string{"--network=base", "--listen=" + listen, "--pay-to=" + testPayTo}, io.Discard)
 }
 
@@ -247,7 +251,9 @@ func TestRPCFailureHidesURL(t *testing.T) {
 			f := PaymentsFile{Network: network, MaxTxUSD: "0.05"}
 			_, _, gw := startPayments(ctx, f)
 			_, rec := paymentsLookup(ctx, f)
-			tool := paidtoolCmd(ctx, []string{"--network=" + network, "--listen=127.0.0.1:0", "--pay-to=" + testPayTo}, io.Discard)
+			tctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			tool := paidtoolCmd(tctx, []string{"--network=" + network, "--listen=127.0.0.1:0", "--pay-to=" + testPayTo}, io.Discard)
+			cancel()
 			for who, err := range map[string]error{"gateway": gw, "reconciler": rec, "paid tool": tool} {
 				if err == nil {
 					t.Errorf("%s on %s with %s: no error", who, network, u)

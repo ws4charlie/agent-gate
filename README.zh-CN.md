@@ -71,10 +71,12 @@ scripts/agentgate-local up
 | 账本、网关、策略、工具网关、支付 | CI 测试，不需要任何密钥 |
 | 本地链上的支付 | 本地 anvil 节点加 mock USDC，在 CI 中运行 |
 | Base Sepolia 上的支付 | 目前已有 99 笔测试网结算，第一笔见下 |
+| 由 QuorumVault 签名的 Base Sepolia 支付 | 已在公开测试网上结算：[交易 1](https://sepolia.basescan.org/tx/0x5f444709722c569902ad135fdb17e122a8b8584f60d88ca97b4e099dca5340ce)、[交易 2](https://sepolia.basescan.org/tx/0x98595c4ca67db1daf0b32ad90770d49b7f2e62f4638ef3ae225fc4b0a556b65b) |
+| Base 主网上的支付 | 还没有。代码支持小额、有上限的主网试点，[默认关闭](docs/zh/payments.md#base-主网不打开开关就不能用) |
 | OpenRouter | 线上测试刚开始，后续继续测 |
 | 真实流量 | 作者自己的 Claude Code 和两个研究 Agent，自 2026-11-07 起；自 2026-11-08 起经由部署在 GCP 虚拟机上的网关 |
 
-**真实流量试用已经开始。** 2026 年 11 月 7–8 日：模型调用 221 次；付费工具调用 101 次，其中 99 次在 Base Sepolia 上付了款，2 次在付款前被拒绝；总花费 $1.38（模型 $0.39，工具 $0.99）；被拒绝的请求 13 次，被内容检查拦下的工具输出 8 次；共 6 个 Agent。这些数字和控制台显示的一致。目前仍只支持测试网，并且只支持单个网关进程。详见[局限](docs/zh/limits.md)。
+**真实流量试用已经开始。** 2026 年 11 月 7–8 日：模型调用 221 次；付费工具调用 101 次，其中 99 次在 Base Sepolia 上付了款，2 次在付款前被拒绝；总花费 $1.38（模型 $0.39，工具 $0.99）；被拒绝的请求 13 次，被内容检查拦下的工具输出 8 次；共 6 个 Agent。这些数字和控制台显示的一致。到目前为止只在测试网上付过款，并且只支持单个网关进程。详见[局限](docs/zh/limits.md)。
 
 ### 测试网结算
 
@@ -95,7 +97,7 @@ scripts/agentgate-local up
 
 QuorumVault 是另一个钱包服务。对于由 AgentGate 管理的钱包，只有请求里带着 Gate 凭证时，QuorumVault 才会签这笔付款。Gate 凭证是一份短时有效的许可，只对应这一笔付款，由 AgentGate 用一把专用的 Ed25519 密钥签名，这把密钥不做别的用途。格式以 QuorumVault 的书面规范为准，`testdata/gate-credential` 里的共享测试向量证明两边逐字节一致。生成密钥时运行 `agentgate gatecred keygen --kid <名字>`：它把种子写进 `data/gate-cred.key`（权限 0600，从不打印），并打印 kid 和公钥。把 `AG_GATE_CRED_KID` 设成这个 kid，再把 kid 和公钥交给 QuorumVault 的运维，由他们加入签名的 gate 设置。
 
-在链上（`network` 为 anvil 或 base-sepolia），网关只通过 QuorumVault 签 x402 付款，自己不持有任何能在链上动钱的密钥。网关需要 `AG_VAULT_*` 连接设置（URL、钱包 id、客户端证书和私钥、CA、令牌 URL、client id、client secret 文件）、上面的 Gate 凭证密钥、`AG_VAULT_AUDIENCE`（QuorumVault 部署名）和 `AG_VAULT_WALLET_ADDRESS`（QuorumVault 钱包的地址）；缺任何一项，网关都拒绝启动。和以前一样，先由策略决定：只有被允许的付款才拿到凭证，凭证只对应这一笔付款，最长 90 秒（可用 `AG_VAULT_CRED_TTL` 缩短）。如果 QuorumVault 拒签，agent 会收到 `vault_refused` 和 QuorumVault 的代码，为这笔付款冻结的钱会被释放，重试就是一笔新的付款。如果 QuorumVault 没有及时回答，agent 会收到 `vault_unavailable`，钱同样被释放；但 QuorumVault 的快速通道计数可能仍会算上这次被放弃的尝试。在 `network: sim`（进程内的测试链，没有任何价值）上，网关用启动时生成的一次性密钥签名，并在日志里写出它的地址。旧的本地密钥设置 `AG_SIGNER`、`AG_WALLET_KEY` 和 `AG_WALLET_KEY_FILE` 已删除：只要设置了其中一个，网关就拒绝启动。
+在链上（`network` 为 anvil、base-sepolia 或 base），网关只通过 QuorumVault 签 x402 付款，自己不持有任何能在链上动钱的密钥。网关需要 `AG_VAULT_*` 连接设置（URL、钱包 id、客户端证书和私钥、CA、令牌 URL、client id、client secret 文件）、上面的 Gate 凭证密钥、`AG_VAULT_AUDIENCE`（QuorumVault 部署名）和 `AG_VAULT_WALLET_ADDRESS`（QuorumVault 钱包的地址）；缺任何一项，网关都拒绝启动。和以前一样，先由策略决定：只有被允许的付款才拿到凭证，凭证只对应这一笔付款，最长 90 秒（可用 `AG_VAULT_CRED_TTL` 缩短）。如果 QuorumVault 拒签，agent 会收到 `vault_refused` 和 QuorumVault 的代码，为这笔付款冻结的钱会被释放，重试就是一笔新的付款。如果 QuorumVault 没有及时回答，agent 会收到 `vault_unavailable`，钱同样被释放；但 QuorumVault 的快速通道计数可能仍会算上这次被放弃的尝试。在 `network: sim`（进程内的测试链，没有任何价值）上，网关用启动时生成的一次性密钥签名，并在日志里写出它的地址。旧的本地密钥设置 `AG_SIGNER`、`AG_WALLET_KEY` 和 `AG_WALLET_KEY_FILE` 已删除：只要设置了其中一个，网关就拒绝启动。
 
 ## 许可证
 

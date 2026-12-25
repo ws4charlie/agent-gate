@@ -31,7 +31,9 @@ docker build --build-arg VERSION=$(git rev-parse --short HEAD) -t agentgate:loca
 
 `deploy/helm/agentgate` 中的 chart 用这个镜像跑两个程序:网关(`agentgate serve`),以及在 `paidtool.enabled` 时的 x402 付费工具(`agentgate paidtool`)。网关启动时执行迁移,提供 `/healthz`(进程在运行)和 `/readyz`(数据库可达)。日志为 JSON。
 
-chart 只通过 values 配置,values 变成环境变量和挂载的文件。它从不创建 secret:数据库 URL、QuorumVault 的证书和 client secret、Gate 凭证密钥、facilitator 密钥、模型提供方密钥,以及带 API key 的链 RPC URL,都来自你在 values 里写名字的 Secret。签名方式不用选:付款走 anvil 或 base-sepolia 时由 QuorumVault 签名,chart 要求填 `vault.*` 和 `gateCred.*`,设置全部 `AG_VAULT_*` 并挂载文件;在 sim 上网关用一次性密钥签名,chart 一个都不设置。旧的 `signer` 或 `wallet.*` 值会让渲染失败。网关只接受自己拥有的私有文件作为 Gate 凭证密钥,所以先由一个 init 容器把它从 Secret 复制到内存目录。`networkPolicy.enabled` 拒绝所有流量,只放行 DNS、你列出的出站组(Postgres、Vault、令牌端点、链 RPC)和网关到付费工具。
+chart 只通过 values 配置,values 变成环境变量和挂载的文件。它从不创建 secret:数据库 URL、QuorumVault 的证书和 client secret、Gate 凭证密钥、facilitator 密钥、模型提供方密钥,以及带 API key 的链 RPC URL,都来自你在 values 里写名字的 Secret。签名方式不用选:付款走 anvil、base-sepolia 或 base 时由 QuorumVault 签名,chart 要求填 `vault.*` 和 `gateCred.*`,设置全部 `AG_VAULT_*` 并挂载文件;在 sim 上网关用一次性密钥签名,chart 一个都不设置。旧的 `signer` 或 `wallet.*` 值会让渲染失败。网关只接受自己拥有的私有文件作为 Gate 凭证密钥,所以先由一个 init 容器把它从 Secret 复制到内存目录。`networkPolicy.enabled` 拒绝所有流量,只放行 DNS、你列出的出站组(Postgres、Vault、令牌端点、链 RPC)和网关到付费工具。
+
+网络 `base` 就是 Base 主网,只用于小额、有上限的主网试点。缺少以下任何一项,chart 都拒绝渲染:`mainnet.allow: true`、不超过 0.05 的 `payments.maxTxUSD`、来自 Secret 的 RPC URL(`chain.rpcUrlSecret`),以及不同于付款钱包的 `paidtool.payTo`。只有这时,网关、付费工具和 console API 才会得到 `AG_ALLOW_MAINNET=1`;在其他网络上,`mainnet.allow` 不起任何作用。
 
 在 kind 中试用:加载镜像,用你自己的 values 文件安装。`values-local.yaml` 是与 QuorumVault 同在本地集群时的示例。
 
@@ -40,4 +42,4 @@ kind load docker-image agentgate:local --name <cluster>
 helm upgrade --install agentgate deploy/helm/agentgate -n agentgate --create-namespace -f <your values>
 ```
 
-`scripts/check-chart.sh` 在 sim 和链上两种情况下检查和渲染 chart,并确认它设置的每个环境变量都列在 `.env.example` 中。CI 在 `helm` job 里运行它。
+`scripts/check-chart.sh` 在 sim、链上和 Base 主网三种设置下检查和渲染 chart,并确认它设置的每个环境变量都列在 `.env.example` 中。CI 在 `helm` job 里运行它。
