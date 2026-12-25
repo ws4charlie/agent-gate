@@ -87,6 +87,10 @@ type VaultConfig struct {
 	WalletID string         // the Gate-governed wallet in Vault (vaultsign config)
 	From     common.Address // that wallet's address: the authorization's from
 	ChainID  uint64
+	// AllowMainnet permits ChainID 8453, Base mainnet. The caller passes in
+	// x402.MainnetAllowed(); the constructor refuses 8453 without it, so a
+	// caller that forgets the switch gets no signer.
+	AllowMainnet bool
 	// TTL of the credential and of the authorization window; 0 = gatecred.DefaultTTL.
 	// The window also ends no later than the paid tool's maxTimeoutSeconds from now.
 	TTL time.Duration
@@ -104,11 +108,18 @@ type VaultSigner struct {
 }
 
 // NewVaultSigner checks the configuration. It signs only on Base Sepolia
-// (84532), a local anvil node (31337), or the simulated chain in tests (1337). The signer is bound to
+// (84532), a local anvil node (31337), the simulated chain in tests (1337),
+// or, only with cfg.AllowMainnet, Base mainnet (8453). The signer is bound to
 // that one chain: a request or credential naming another is refused
 // (checkAllowed compares the request's network with Network()).
 func NewVaultSigner(cfg VaultConfig) (*VaultSigner, error) {
-	if cfg.ChainID != x402.BaseSepoliaChainID && cfg.ChainID != x402.AnvilChainID && cfg.ChainID != x402.LocalChainID {
+	switch cfg.ChainID {
+	case x402.BaseSepoliaChainID, x402.AnvilChainID, x402.LocalChainID:
+	case x402.BaseChainID:
+		if !cfg.AllowMainnet {
+			return nil, ErrRefusedChain
+		}
+	default:
 		return nil, ErrRefusedChain
 	}
 	if cfg.Client == nil {
@@ -129,7 +140,11 @@ func NewVaultSigner(cfg VaultConfig) (*VaultSigner, error) {
 	if cfg.TTL < MinVaultTTL || cfg.TTL > gatecred.MaxTTL {
 		return nil, fmt.Errorf("wallet: vault credential TTL %s must be between %s and %s", cfg.TTL, MinVaultTTL, gatecred.MaxTTL)
 	}
-	return &VaultSigner{cfg: cfg, maxTx: DefaultMaxTx, now: time.Now}, nil
+	v := &VaultSigner{cfg: cfg, maxTx: DefaultMaxTx, now: time.Now}
+	if v.mainnet() {
+		v.maxTx = x402.MainnetMaxTx
+	}
+	return v, nil
 }
 
 func (v *VaultSigner) Address() common.Address { return v.cfg.From }
@@ -137,11 +152,36 @@ func (v *VaultSigner) Network() string         { return "eip155:" + strconv.Form
 func (v *VaultSigner) WalletID() string        { return v.cfg.WalletID }
 func (v *VaultSigner) Audience() string        { return v.cfg.Audience }
 
+func (v *VaultSigner) mainnet() bool { return v.cfg.ChainID == x402.BaseChainID }
+
 // SetMaxTx sets the per-transaction cap; <= 0 is ignored (see Wallet.SetMaxTx).
+// On Base mainnet it never goes above x402.MainnetMaxTx.
 func (v *VaultSigner) SetMaxTx(n money.Nanos) {
+	if v.mainnet() {
+		n = min(n, x402.MainnetMaxTx)
+	}
 	if n > 0 {
 		v.maxTx = n
 	}
+}
+
+// MaxTx is the per-transaction cap.
+func (v *VaultSigner) MaxTx() money.Nanos { return v.maxTx }
+
+// checkMainnet is what a payment on Base mainnet must also satisfy: the asset
+// is Circle's USDC (the cap is in dollars, and only that token is a dollar
+// with 6 decimals), and the payee is not the paying wallet itself.
+func (v *VaultSigner) checkMainnet(req x402.Requirements) error {
+	if !v.mainnet() {
+		return nil
+	}
+	if common.HexToAddress(req.Asset) != common.HexToAddress(x402.USDCBase) {
+		return fmt.Errorf("wallet: on Base mainnet only USDC %s is paid, not %s", x402.USDCBase, common.HexToAddress(req.Asset).Hex())
+	}
+	if common.HexToAddress(req.PayTo) == v.cfg.From {
+		return errors.New("wallet: on Base mainnet the payee must not be the paying wallet")
+	}
+	return nil
 }
 
 // SetClock is for tests.
@@ -167,6 +207,9 @@ func (v *VaultSigner) Prepare(ctx context.Context, allowed policy.Allowed, holdI
 	issued := now - int64(authBackdate/time.Second)
 	expires := min(issued+int64(v.cfg.TTL/time.Second), now+int64(req.MaxTimeoutSeconds))
 	amt, err := checkAllowed(ctx, allowed, holdID, req, v.Network(), v.maxTx, func() error {
+		if err := v.checkMainnet(req); err != nil {
+			return err
+		}
 		if expires-now < int64(MinVaultWindow/time.Second) {
 			return fmt.Errorf("%w (maxTimeoutSeconds %d, need %d)", ErrWindowTooShort, req.MaxTimeoutSeconds, int(MinVaultWindow.Seconds()))
 		}
@@ -206,6 +249,7 @@ func (v *VaultSigner) SignFor(ctx context.Context, p *Pending, d Decision) (x402
 		ExpiresAt:      p.auth.ValidBefore.Int64(),
 		PolicyVersion:  d.PolicyVersion,
 		DecisionReason: d.Reason,
+		AllowMainnet:   v.cfg.AllowMainnet,
 	})
 	if err != nil {
 		return zero, at, fmt.Errorf("wallet: minting the gate credential: %w", err)

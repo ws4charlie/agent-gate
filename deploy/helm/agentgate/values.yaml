@@ -25,8 +25,8 @@ providerKeys:
   existingSecret: ""
 
 # Chain JSON-RPC URL (AG_RPC_URL) for the gateway's reconciler and the paid
-# tool. Required when payments.network or paidtool.network is anvil or
-# base-sepolia; sim ignores it. Set exactly one: rpcUrl for a URL that holds
+# tool. Required when payments.network or paidtool.network is anvil,
+# base-sepolia or base; sim ignores it. On base only rpcUrlSecret is accepted. Set exactly one: rpcUrl for a URL that holds
 # no secret (in-cluster anvil), rpcUrlSecret for one that carries a provider
 # API key.
 chain:
@@ -64,11 +64,17 @@ gateway:
   affinity: {}
   podAnnotations: {}
 
+# Network base is Base mainnet, real money: a small, capped pilot. With allow
+# true AND the network base, the gateway, the paid tool and the console API get
+# AG_ALLOW_MAINNET=1; base without it does not render. Must be a boolean.
+mainnet:
+  allow: false
+
 # x402 payments (AG_PAYMENTS). Off by default.
 payments:
   enabled: false
-  network: ""                  # required when enabled: sim | anvil | base-sepolia
-  maxTxUSD: ""                 # the signer's own per-transaction cap; empty: $1
+  network: ""                  # required when enabled: sim | anvil | base-sepolia | base (needs mainnet.allow)
+  maxTxUSD: ""                 # the signer's own per-transaction cap; empty: $1. base: required, at most "0.05"
   tools: {}                    # tool name -> URL
   # Tools served by this release's paid tool (when paidtool.enabled): each
   # name becomes http://<paidtool service>:<port>/<name>.
@@ -77,7 +83,7 @@ payments:
   chainQueryURL: ""
 
 # QuorumVault, the only signer on a chain: required when payments.enabled and
-# payments.network is anvil or base-sepolia (on sim the gateway signs with a
+# payments.network is anvil, base-sepolia or base (on sim the gateway signs with a
 # throw-away key and these are unused). Non-secret settings as values; files
 # from Secrets.
 vault:
@@ -103,22 +109,22 @@ vault:
 # A Secret volume is none of these, so an init container (this image,
 # `agentgate gatecred install`) copies it into a private in-memory directory.
 gateCred:
-  existingSecret: ""           # required with payments on anvil or base-sepolia
+  existingSecret: ""           # required with payments on anvil, base-sepolia or base
   key: gate-cred.key
-  kid: ""                      # AG_GATE_CRED_KID, required with payments on anvil or base-sepolia
+  kid: ""                      # AG_GATE_CRED_KID, required with payments on anvil, base-sepolia or base
 
 # The x402 seller with its own facilitator (`agentgate paidtool`).
 paidtool:
   enabled: false
   port: 9402
-  network: sim                 # sim | anvil | base-sepolia
-  payTo: ""                    # required when enabled: address that receives payment
+  network: sim                 # sim | anvil | base-sepolia | base (needs mainnet.allow; tools above $0.05 are not offered)
+  payTo: ""                    # required when enabled: address that receives payment; on base not vault.walletAddress
   fund: ""                     # anvil only: mint this many USDC at start (on sim the
   fundAddress: ""              # gateway's key is made at start, so there is nothing to fund)
   # anvil: accept this already deployed EIP-3009 token (e.g. QuorumVault's
   # mock USDC, onboarding output usdc_address) instead of deploying a mock.
   token: ""
-  # base-sepolia: Secret holding AG_FACILITATOR_KEY (pays gas to settle).
+  # base-sepolia, base: Secret holding AG_FACILITATOR_KEY (pays gas to settle).
   facilitatorKey:
     existingSecret: ""
     key: AG_FACILITATOR_KEY
@@ -162,14 +168,14 @@ consoleApi:
   lowBalanceUSD: ""            # AG_CONSOLE_API_LOW_BALANCE_USD; empty: no alert
   # Gate's own wallet on chain (GET /console/v1/wallet and a low_balance
   # alert): the console API reads vault.walletAddress's balances over the
-  # chain RPC (chain.*), cached. Needs payments on anvil or base-sepolia;
+  # chain RPC (chain.*), cached. Needs payments on anvil, base-sepolia or base;
   # with networkPolicy.enabled it gets networkPolicy.egress.chainRpc.
   wallet:
     enabled: false
     # Tenant ids (keys of tenants) that see it: the platform's own, never a
     # customer. Others get 404. Empty: no tenant sees it.
     tenants: []                # AG_CONSOLE_API_WALLET_TENANTS
-    usdc: ""                   # anvil: the USDC token address; default paidtool.token. base-sepolia: Circle's, leave empty
+    usdc: ""                   # anvil: the USDC token address; default paidtool.token. base-sepolia, base: Circle's, leave empty
     ttl: ""                    # AG_CONSOLE_API_WALLET_TTL, default 30s
     minUSD: ""                 # AG_CONSOLE_API_WALLET_MIN_USD, default 1; "0": no USDC alert
     minGasETH: ""              # AG_CONSOLE_API_WALLET_MIN_GAS_ETH; empty: no gas alert

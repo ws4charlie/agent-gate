@@ -37,8 +37,8 @@ const (
 
 	// Gate's own wallet on chain (GET /console/v1/wallet). The address is
 	// AG_VAULT_WALLET_ADDRESS and the node AG_RPC_URL, as the gateway's.
-	EnvConsoleAPIWalletNetwork = "AG_CONSOLE_API_WALLET_NETWORK"     // anvil | base-sepolia; empty: off
-	EnvConsoleAPIWalletUSDC    = "AG_CONSOLE_API_WALLET_USDC"        // the token address; anvil only (base-sepolia: Circle's)
+	EnvConsoleAPIWalletNetwork = "AG_CONSOLE_API_WALLET_NETWORK"     // anvil | base-sepolia | base (needs AG_ALLOW_MAINNET=1); empty: off
+	EnvConsoleAPIWalletUSDC    = "AG_CONSOLE_API_WALLET_USDC"        // the token address; anvil only (base-sepolia, base: Circle's)
 	EnvConsoleAPIWalletTTL     = "AG_CONSOLE_API_WALLET_TTL"         // Go duration; default 30s
 	EnvConsoleAPIWalletMinUSD  = "AG_CONSOLE_API_WALLET_MIN_USD"     // alert below; default 1; 0: off
 	EnvConsoleAPIWalletMinGas  = "AG_CONSOLE_API_WALLET_MIN_GAS_ETH" // alert below; empty or 0: off
@@ -85,8 +85,17 @@ func walletConfig(network, usdc, ttl, minUSD, minGas string) (*consoleapi.Wallet
 			return nil, fmt.Errorf("console-api: %s: on base-sepolia the token is Circle's USDC %s; leave it empty", EnvConsoleAPIWalletUSDC, x402.USDCBaseSepolia)
 		}
 		usdc = x402.USDCBaseSepolia
+	case x402.NameBase:
+		if err := x402.CheckMainnetAllowed(); err != nil {
+			return nil, fmt.Errorf("console-api: %s: %w", EnvConsoleAPIWalletNetwork, err)
+		}
+		c.ChainID, c.AllowMainnet = x402.BaseChainID, true
+		if usdc != "" && !strings.EqualFold(usdc, x402.USDCBase) {
+			return nil, fmt.Errorf("console-api: %s: on base the token is Circle's USDC %s; leave it empty", EnvConsoleAPIWalletUSDC, x402.USDCBase)
+		}
+		usdc = x402.USDCBase
 	default:
-		return nil, fmt.Errorf("console-api: %s=%q: want anvil or base-sepolia (or empty: off)", EnvConsoleAPIWalletNetwork, network)
+		return nil, fmt.Errorf("console-api: %s=%q: want anvil or base-sepolia, or base with %s=1 (or empty: off)", EnvConsoleAPIWalletNetwork, network, x402.EnvAllowMainnet)
 	}
 	c.USDC = ecommon.HexToAddress(usdc)
 	addr := strings.TrimSpace(os.Getenv(EnvVaultWalletAddress))
@@ -139,7 +148,7 @@ func consoleAPICmd(ctx context.Context, args []string, stdout io.Writer) error {
 	issuerCA := c.fs.String("issuer-ca", os.Getenv(EnvConsoleAPIIssuerCA), "PEM file of CA certificates the IdP's TLS is checked against, besides the system roots (default $"+EnvConsoleAPIIssuerCA+"; empty: system roots only)")
 	rolePrefix := c.fs.String("role-prefix", os.Getenv(EnvConsoleAPIRolePrefix), "only role entries with this exact prefix count, e.g. console- (default $"+EnvConsoleAPIRolePrefix+"; empty: bare role names)")
 	jwksHosts := c.fs.String("jwks-hosts", os.Getenv(EnvConsoleAPIJWKSHosts), "hosts besides the issuer's that its jwks_uri may name, comma-separated (default $"+EnvConsoleAPIJWKSHosts+"; empty: the issuer's host only)")
-	walletNet := c.fs.String("wallet-network", os.Getenv(EnvConsoleAPIWalletNetwork), "chain of Gate's wallet for /wallet: anvil or base-sepolia (default $"+EnvConsoleAPIWalletNetwork+"; empty: off)")
+	walletNet := c.fs.String("wallet-network", os.Getenv(EnvConsoleAPIWalletNetwork), "chain of Gate's wallet for /wallet: anvil, base-sepolia, or base with $"+x402.EnvAllowMainnet+"=1 (default $"+EnvConsoleAPIWalletNetwork+"; empty: off)")
 	walletUSDC := c.fs.String("wallet-usdc", os.Getenv(EnvConsoleAPIWalletUSDC), "anvil: the USDC token address (default $"+EnvConsoleAPIWalletUSDC+")")
 	walletTTL := c.fs.String("wallet-ttl", os.Getenv(EnvConsoleAPIWalletTTL), "how long a wallet read is cached (default $"+EnvConsoleAPIWalletTTL+", 30s)")
 	walletMinUSD := c.fs.String("wallet-min-usd", os.Getenv(EnvConsoleAPIWalletMinUSD), "low_balance alert when the wallet's USDC is below this (default $"+EnvConsoleAPIWalletMinUSD+", 1; 0: off)")

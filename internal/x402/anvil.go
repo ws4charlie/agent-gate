@@ -58,12 +58,12 @@ type Node struct {
 func DialAnvil(ctx context.Context, url string) (*Node, error) {
 	rc, err := rpc.DialContext(ctx, url)
 	if err != nil {
-		return nil, fmt.Errorf("anvil: dial %s: %w", url, err)
+		return nil, fmt.Errorf("anvil: dial: %w", scrubErr(err, url))
 	}
 	var ver string
 	if err := rc.CallContext(ctx, &ver, "web3_clientVersion"); err != nil {
 		rc.Close()
-		return nil, fmt.Errorf("anvil: web3_clientVersion: %w", err)
+		return nil, fmt.Errorf("anvil: web3_clientVersion: %w", scrubErr(err, url))
 	}
 	if !strings.Contains(strings.ToLower(ver), "anvil") {
 		rc.Close()
@@ -72,7 +72,7 @@ func DialAnvil(ctx context.Context, url string) (*Node, error) {
 	var id hexutil.Big
 	if err := rc.CallContext(ctx, &id, "eth_chainId"); err != nil {
 		rc.Close()
-		return nil, fmt.Errorf("anvil: eth_chainId: %w", err)
+		return nil, fmt.Errorf("anvil: eth_chainId: %w", scrubErr(err, url))
 	}
 	if !id.ToInt().IsUint64() {
 		rc.Close()

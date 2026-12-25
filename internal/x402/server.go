@@ -149,7 +149,15 @@ func (v *Verifier) unclaim(n [32]byte) { v.mu.Lock(); delete(v.seen, n); v.mu.Un
 // Spec "authorization" flow: verify -> resource -> settle -> respond. The
 // resource's output is buffered and only released once settlement succeeded,
 // so a failed settlement never hands out an unpaid result.
+//
+// On Base mainnet a resource priced above MainnetMaxTx is not offered at all:
+// it answers 404, with no price a caller could pay.
 func (v *Verifier) Protect(amount *big.Int, desc string, next http.Handler) http.Handler {
+	if v.Network == NetworkBase && overMainnetCap(amount) {
+		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "not offered on Base mainnet: the price is above the cap", http.StatusNotFound)
+		})
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		want := v.requirements(amount)
 		res := Resource{URL: r.URL.Path, Description: desc, MimeType: "application/json"}

@@ -18,12 +18,13 @@ import (
 	"time"
 
 	"github.com/ws4charlie/agent-gate/console"
+	"github.com/ws4charlie/agent-gate/internal/x402"
 )
 
 // usdcOn is Circle's USDC contract per payments network, for the wallet tile.
 var usdcOn = map[string]string{
-	"base-sepolia": "0x036CbD53842c5426634e7929541eC2318f3dCF7e",
-	"base":         "0x833589fCD6eDb6E08f4c7C32D4c71b54bdA02913",
+	"base-sepolia": x402.USDCBaseSepolia,
+	x402.NameBase:  x402.USDCBase,
 }
 
 // walletUSDC is the wallet tile's USDC contract: --usdc if set, else Circle's
@@ -33,7 +34,7 @@ func walletUSDC(flag, network string) string { return cmp.Or(flag, usdcOn[networ
 // explorerOn is the block explorer per payments network, for links on the page.
 var explorerOn = map[string]string{
 	"base-sepolia": "https://sepolia.basescan.org",
-	"base":         "https://basescan.org",
+	x402.NameBase:  "https://basescan.org",
 }
 
 // consoleCmd is `agentgate console`: the local web console. It listens on

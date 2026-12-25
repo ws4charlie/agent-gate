@@ -45,11 +45,24 @@ The cost is that a failed payment takes a few minutes to come back. We accept th
 
 ## LiteScraper, the demo seller
 
-Our wallet only works on testnets, and real paid tools want real money. So the repository includes a paid search tool, LiteScraper, to play the seller.
+Our wallet works on testnets unless mainnet is switched on, and real paid tools want real money. So the repository includes a paid search tool, LiteScraper, to play the seller.
 
 It charges the agent in test USDC, which goes to our own address, then runs the search on Firecrawl with an ordinary API key. The results are real, but Firecrawl never sees a payment or a signature.
 
 This proves the payment path works on a public network. It doesn't prove it works with a seller we don't control.
+
+## Base mainnet: off unless you switch it on
+
+The code can pay on Base mainnet (`network: base`, chain id 8453) for a small, capped mainnet pilot. No mainnet payment has been made yet. Every one of these must hold, or the process refuses to start:
+
+- `AG_ALLOW_MAINNET` is exactly `1` for the gateway, the paid tool and the console API. `true` or `yes` counts as off. In Helm, set `mainnet.allow: true`.
+- `max_tx_usd` is set, above 0 and at most `0.05`. The signer itself also refuses more than $0.05 there.
+- `AG_RPC_URL` is set and the node reports chain id 8453.
+- QuorumVault signs. A key held by the gateway still signs only on the simulated chain.
+
+On mainnet the signer pays only in Circle's USDC, and never to the paying wallet itself. The paid tool does not offer anything above $0.05. It reads the token's name, version and domain separator from the contract at start, and stops if they don't agree: the mainnet token's signing name differs from the testnet one, and a signature over the wrong name is worthless.
+
+An RPC URL usually carries a provider key, so start-up and payment errors never print it.
 
 ## Renewing the Vault certificate
 
@@ -63,7 +76,7 @@ A running Gate reloads the pair by itself; no restart. It never uses a certifica
 
 ## Good to know
 
-- This runs on testnets only, and the wallet refuses mainnet.
+- Mainnet is an explicit opt-in: without `AG_ALLOW_MAINNET=1` the gateway, the paid tool and the signer all refuse it. See [above](#base-mainnet-off-unless-you-switch-it-on).
 - An agent's balance is a number in our ledger, while the USDC in the wallet is the money itself. A payment needs both.
 - All agents share one wallet: budgets are separate, funds aren't.
 - anvil is chain id 31337 and Base Sepolia is 84532, so nothing signed on a local anvil node is valid on Base Sepolia. The gateway and the paid tool read the id from the node at start-up and refuse an anvil at any other id; start it with `anvil --chain-id 31337`.

@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# check-chart: lint and render the Helm chart (deploy/helm/agentgate) on sim
-# and on a chain (QuorumVault signs) and check what it renders:
+# check-chart: lint and render the Helm chart (deploy/helm/agentgate) on sim,
+# on a chain (QuorumVault signs) and on Base mainnet, and check what it renders:
 #   - every env var name it sets is listed in .env.example (so the chart and
 #     the code cannot drift apart: cmd/agentgate/envlist_test.go ties
 #     .env.example to the code);
 #   - payments on a chain set every AG_VAULT_* in .env.example and the Gate
 #     credential key; payments on sim set none of them; neither sets a
 #     retired local-key setting (AG_SIGNER, AG_WALLET_KEY*);
+#   - AG_ALLOW_MAINNET appears only with mainnet.allow=true and network base;
 #   - the chart never renders a Secret;
 #   - the defaults alone refuse to render (the database Secret is required);
 #   - every other validation refuses its bad setting (must_fail cases).
@@ -21,7 +22,7 @@ bad() { echo "check-chart: $*"; fail=1; }
 listed=$(sed -n 's/^\([A-Z][A-Z0-9_]*\)=.*/\1/p' .env.example | sort -u)
 envnames() { sed -n 's/^ *- {*name: \([A-Z][A-Z0-9_]*\)[,}]*.*/\1/p' "$1" | sort -u; }
 
-for mode in sim vault; do
+for mode in sim vault base; do
   helm lint --strict "$chart" -f "$chart/ci/$mode-values.yaml" >/dev/null || bad "helm lint ($mode) failed"
   helm template t "$chart" -f "$chart/ci/$mode-values.yaml" > "$tmp/$mode.yaml"
   n=$(envnames "$tmp/$mode.yaml" | wc -l | tr -d ' ')
@@ -174,6 +175,46 @@ must_fail sim "sim payments are not payable in Kubernetes" --set paidtool.fundAd
 must_fail sim "paidtool.token is for paidtool.network=anvil only" --set paidtool.token=0x00000000000000000000000000000000000000aa
 must_fail vault "paidtool.token must be a 0x address" --set paidtool.token=usdc
 must_fail vault "gateCred.key must be a plain file name" --set gateCred.key=../k
+
+# Network base (Base mainnet): the switch reaches the three pods that need it,
+# and only with mainnet.allow=true AND network base.
+base() { helm template t "$chart" -f "$chart/ci/base-values.yaml" "$@"; }
+for d in t-agentgate-gateway t-agentgate-paidtool t-agentgate-console-api; do
+  doc "$tmp/base.yaml" Deployment "$d" | grep -qF '{name: AG_ALLOW_MAINNET, value: "1"}' || bad "base: $d lacks AG_ALLOW_MAINNET=1"
+  doc "$tmp/base.yaml" Deployment "$d" | grep -qF 'secretKeyRef: {name: "agentgate-rpc", key: "AG_RPC_URL"}' || bad "base: $d lacks the RPC Secret"
+done
+[ "$(grep -c AG_ALLOW_MAINNET "$tmp/base.yaml")" -eq 3 ] || bad "base: AG_ALLOW_MAINNET is not set exactly once in each of the three pods"
+doc "$tmp/base.yaml" ConfigMap t-agentgate-config | grep -qF '"max_tx_usd": "0.05"' || bad "base: the cap is not in payments.json"
+for v in $(grep -o '^AG_VAULT_[A-Z_]*' .env.example | grep -v CRED_TTL) AG_GATE_CRED_KEY_FILE AG_GATE_CRED_KID AG_FACILITATOR_KEY; do
+  envnames "$tmp/base.yaml" | grep -qx "$v" || bad "base: $v is not set"
+done
+for mode in sim vault; do
+  if grep -q AG_ALLOW_MAINNET "$tmp/$mode.yaml"; then bad "$mode: sets AG_ALLOW_MAINNET"; fi
+  # mainnet.allow alone changes nothing off base.
+  helm template t "$chart" -f "$chart/ci/$mode-values.yaml" --set mainnet.allow=true | diff -q - "$tmp/$mode.yaml" >/dev/null ||
+    bad "$mode: mainnet.allow=true changes the render"
+done
+sepolia=$(base --set mainnet.allow=true,payments.network=base-sepolia,paidtool.network=base-sepolia) || bad "base-sepolia does not render"
+if grep -q AG_ALLOW_MAINNET <<<"$sepolia"; then bad "base-sepolia with mainnet.allow=true sets AG_ALLOW_MAINNET"; fi
+must_fail base "needs mainnet.allow=true" --set mainnet.allow=false
+must_fail base "needs mainnet.allow=true" --set mainnet=null
+for v in true yes 1; do must_fail base "needs mainnet.allow=true" --set-string mainnet.allow=$v; done
+must_fail base "needs mainnet.allow=true" --set mainnet.allow=1
+must_fail base "needs mainnet.allow=true" --set mainnet.allow=false,payments.enabled=false,consoleApi.wallet.enabled=false
+must_fail base "needs mainnet.allow=true" --set mainnet.allow=false,paidtool.enabled=false,payments.paidtoolTools=null
+must_fail base "payments.maxTxUSD is required on network base" --set payments.maxTxUSD=
+for v in 0 0.050000001 0.06 1; do must_fail base "must be above 0 and at most 0.05" --set-string payments.maxTxUSD=$v; done
+must_fail base "must be above 0 and at most 0.05" --set payments.maxTxUSD=0.5
+for v in -0.01 5e-2 five; do must_fail base "payments.maxTxUSD is required on network base" --set-string payments.maxTxUSD=$v; done
+base --set payments.maxTxUSD=0.05 >/dev/null || bad "base: maxTxUSD 0.05 as a number does not render"
+must_fail base "chain.rpcUrl or chain.rpcUrlSecret.name is required" --set chain.rpcUrlSecret.name=
+must_fail base "not chain.rpcUrl" --set chain.rpcUrlSecret.name=,chain.rpcUrl=https://rpc.example.invalid/key
+must_fail base "paidtool.network=base needs paidtool.facilitatorKey.existingSecret" --set paidtool.facilitatorKey.existingSecret=
+must_fail base "paidtool.payTo must not be vault.walletAddress" --set-string vault.walletAddress=0x70997970c51812dc3a010c7d01b50e0d17dc79c8
+must_fail base "vault.url is required" --set vault.url=
+must_fail base "gateCred.existingSecret is required" --set gateCred.existingSecret=
+must_fail base "gateCred.kid is required" --set gateCred.kid=
+must_fail base "consoleApi.wallet.usdc is for payments.network=anvil only" --set-string consoleApi.wallet.usdc=0x00000000000000000000000000000000000000aa
 
 # The settings that pass: the literal RPC URL, and the image by digest.
 lit=$(helm template t "$chart" -f "$chart/ci/vault-values.yaml" --set chain.rpcUrlSecret.name=,chain.rpcUrl=http://anvil.qv.svc:8545) ||

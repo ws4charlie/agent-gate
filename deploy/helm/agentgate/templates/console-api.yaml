@@ -93,6 +93,11 @@ spec:
             {{- with $c.lowBalanceUSD }}
             - {name: AG_CONSOLE_API_LOW_BALANCE_USD, value: {{ . | quote }}}
             {{- end }}
+            {{- if .Values.payments.enabled }}
+            {{- with include "agentgate.mainnetEnv" (dict "ctx" . "network" .Values.payments.network) }}
+            {{- . | nindent 12 }}
+            {{- end }}
+            {{- end }}
             {{- if include "agentgate.consoleWallet" . }}
             # Gate's wallet, read from the chain: its address and the RPC
             # (the URL from its Secret when it carries a key). No key.

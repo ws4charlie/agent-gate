@@ -40,8 +40,10 @@ const (
 	DefaultTTL = 90 * time.Second
 	// MaxSize is the largest credential (with sig) Vault accepts, in bytes.
 	MaxSize = 4096
-	// BaseSepolia is the only chain Gate pays on today.
+	// BaseSepolia is the public testnet Gate pays on.
 	BaseSepolia = "eip155:84532"
+	// Base is Base mainnet: Mint refuses it without Credential.AllowMainnet.
+	Base = "eip155:8453"
 
 	maxSafeInt = 1<<53 - 1 // integers stay below 2^53 so both sides hold them exactly
 )
@@ -62,6 +64,10 @@ type Credential struct {
 	ExpiresAt      int64  // unix seconds, after IssuedAt
 	PolicyVersion  string // opaque UTF-8, 1-64 bytes
 	DecisionReason string // opaque UTF-8, 1-256 bytes
+
+	// AllowMainnet lets Mint sign a credential for Base mainnet. It is the
+	// caller's permission, not a field of the credential: it is never encoded.
+	AllowMainnet bool
 }
 
 // Signed is a minted credential, ready to embed as a JSON object (not a
@@ -170,6 +176,9 @@ func Mint(key Key, c Credential) (Signed, error) {
 	}
 	if err := validate(c); err != nil {
 		return Signed{}, err
+	}
+	if c.Chain == Base && !c.AllowMainnet {
+		return Signed{}, fieldErr("chain", "%s is Base mainnet, which is not allowed here", Base)
 	}
 	if c.ExpiresAt-c.IssuedAt > int64(MaxTTL/time.Second) {
 		return Signed{}, fieldErr("expires_at", "lifetime %ds is above the maximum %ds", c.ExpiresAt-c.IssuedAt, int64(MaxTTL/time.Second))

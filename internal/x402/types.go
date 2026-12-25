@@ -22,12 +22,16 @@ const (
 	Version     = 2
 	SchemeExact = "exact"
 
-	// LocalChainID is go-ethereum's simulated backend; the only chain besides
-	// Base Sepolia that the wallet will sign for (I10 hardening).
+	// LocalChainID is go-ethereum's simulated backend: the only chain a local
+	// key signs for (I10 hardening). Every other chain signs through QuorumVault.
 	LocalChainID       = 1337
 	BaseSepoliaChainID = 84532
 	NetworkLocal       = "eip155:1337"
 	NetworkBaseSepolia = "eip155:84532"
+
+	// Base mainnet: real money, refused everywhere unless MainnetAllowed.
+	BaseChainID = 8453
+	NetworkBase = "eip155:8453"
 
 	// AnvilChainID is the local anvil node's own private chain id, so nothing
 	// signed on it is valid on Base Sepolia. It is the only id an anvil node
@@ -37,6 +41,9 @@ const (
 	// USDC on Base Sepolia. Source: Circle, "USDC Contract Addresses",
 	// https://developers.circle.com/stablecoins/usdc-contract-addresses
 	USDCBaseSepolia = "0x036CbD53842c5426634e7929541eC2318f3dCF7e"
+	// USDCBase is USDC on Base mainnet (same source). Its EIP-712 name is not
+	// the testnet token's, so the paid tool reads the domain from the contract.
+	USDCBase = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
 )
 
 // Resource describes what is being paid for.
