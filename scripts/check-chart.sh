@@ -18,6 +18,14 @@ chart=deploy/helm/agentgate
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 fail=0
 bad() { echo "check-chart: $*"; fail=1; }
+# has: grep -q for the end of a pipe. It reads all of its input. grep -q stops at
+# the first match, the command before it then dies of SIGPIPE, and pipefail turns
+# the match into a failure, at random: a good chart fails, or a "must not
+# contain" check passes. The check below keeps grep -q off the end of a pipe.
+has() { [ "$(grep -c "$@")" -gt 0 ]; }
+if awk '/^ *#/{next} (prev ~ /\|[ \\]*$/ && prev !~ /\|\|[ \\]*$/ && $0 ~ /^ *grep -[a-zA-Z]*q/) || $0 ~ /[^|]\| *grep -[a-zA-Z]*q/ {print FILENAME": "FNR": "$0; f=1} {prev=$0} END{exit !f}' scripts/check-chart.sh; then
+  bad "grep -q at the end of a pipe (above): use has"
+fi
 
 listed=$(sed -n 's/^\([A-Z][A-Z0-9_]*\)=.*/\1/p' .env.example | sort -u)
 envnames() { sed -n 's/^ *- {*name: \([A-Z][A-Z0-9_]*\)[,}]*.*/\1/p' "$1" | sort -u; }
@@ -35,8 +43,8 @@ for mode in sim vault base; do
 done
 
 for v in $(grep -o '^AG_VAULT_[A-Z_]*' .env.example) AG_GATE_CRED_KEY_FILE AG_GATE_CRED_KID; do
-  envnames "$tmp/vault.yaml" | grep -qx "$v" || bad "vault: $v is not set"
-  if envnames "$tmp/sim.yaml" | grep -qx "$v"; then bad "sim: $v is set"; fi
+  envnames "$tmp/vault.yaml" | has -x "$v" || bad "vault: $v is not set"
+  if envnames "$tmp/sim.yaml" | has -x "$v"; then bad "sim: $v is set"; fi
 done
 for mode in sim vault; do
   if grep -q 'AG_SIGNER\|AG_WALLET_KEY' "$tmp/$mode.yaml"; then bad "$mode: renders a retired local-key setting"; fi
@@ -53,7 +61,7 @@ for k in Deployment Service ConfigMap NetworkPolicy; do
     bad "vault: no console-api $k"
 done
 if grep -q 'console-api' "$tmp/sim.yaml"; then bad "sim: renders console-api with consoleApi.enabled=false"; fi
-helm template t "$chart" -f "$chart/ci/vault-values.yaml" --set consoleApi.readOnly=true | grep -q 'name: AG_CONSOLE_API_READ_ONLY, value: "true"' ||
+helm template t "$chart" -f "$chart/ci/vault-values.yaml" --set consoleApi.readOnly=true | has 'name: AG_CONSOLE_API_READ_ONLY, value: "true"' ||
   bad "consoleApi.readOnly=true does not set AG_CONSOLE_API_READ_ONLY"
 capi=$(awk '/^kind: Deployment$/{d=1; buf=""} d{buf=buf"\n"$0} /^---$/{if (d && buf ~ /console-api/) print buf; d=0} END{if (d && buf ~ /console-api/) print buf}' "$tmp/vault.yaml")
 for v in AG_CONSOLE_API_ISSUER AG_CONSOLE_API_AUDIENCE AG_CONSOLE_API_TENANTS AG_CONSOLE_API_ORIGINS AG_VAULT_URL AG_VAULT_CERT DATABASE_URL; do
@@ -77,10 +85,10 @@ done
 for v in AG_VAULT_KEY AG_VAULT_CA AG_VAULT_CLIENT_SECRET_FILE AG_GATE_CRED AG_PAYMENTS tls.key client_secret AG_FACILITATOR_KEY; do
   if grep -q "$v" <<<"$wdep"; then bad "consoleApi.wallet: console-api gets $v"; fi
 done
-doc "$tmp/wallet.yaml" NetworkPolicy t-agentgate-console-api | grep -q 'port: 8545' || bad "consoleApi.wallet: the console-api NetworkPolicy has no chain RPC egress"
-if doc "$tmp/vault.yaml" NetworkPolicy t-agentgate-console-api | grep -q 'port: 8545'; then bad "console-api NetworkPolicy reaches the chain RPC with consoleApi.wallet off"; fi
+doc "$tmp/wallet.yaml" NetworkPolicy t-agentgate-console-api | has 'port: 8545' || bad "consoleApi.wallet: the console-api NetworkPolicy has no chain RPC egress"
+if doc "$tmp/vault.yaml" NetworkPolicy t-agentgate-console-api | has 'port: 8545'; then bad "console-api NetworkPolicy reaches the chain RPC with consoleApi.wallet off"; fi
 helm template t "$chart" -f "$chart/ci/vault-values.yaml" --set consoleApi.wallet.enabled=true,consoleApi.wallet.usdc=0x00000000000000000000000000000000000000bb |
-  grep -qF 'AG_CONSOLE_API_WALLET_USDC, value: "0x00000000000000000000000000000000000000bb"' || bad "consoleApi.wallet.usdc is not rendered"
+  has -F 'AG_CONSOLE_API_WALLET_USDC, value: "0x00000000000000000000000000000000000000bb"' || bad "consoleApi.wallet.usdc is not rendered"
 
 # consoleApi.issuerCA and rolePrefix: the CA file is mounted read-only from
 # its Secret or ConfigMap key and named by AG_CONSOLE_API_ISSUER_CA; the
@@ -95,9 +103,9 @@ for src in secretName configMapName; do
   grep -qF 'AG_CONSOLE_API_ROLE_PREFIX, value: "console-"' <<<"$ca" || bad "consoleApi.rolePrefix is not passed"
 done
 grep -A3 'name: issuer-ca$' <<<"$(helm template t "$chart" -f "$chart/ci/vault-values.yaml" --set consoleApi.issuerCA.secretName=kc-ca,consoleApi.issuerCA.key=ca.crt)" |
-  grep -q 'secretName: "kc-ca"' || bad "issuerCA.secretName: the volume is not that Secret"
+  has 'secretName: "kc-ca"' || bad "issuerCA.secretName: the volume is not that Secret"
 grep -A3 'name: issuer-ca$' <<<"$(helm template t "$chart" -f "$chart/ci/vault-values.yaml" --set consoleApi.issuerCA.configMapName=kc-ca,consoleApi.issuerCA.key=ca.crt)" |
-  grep -q 'name: "kc-ca"' || bad "issuerCA.configMapName: the volume is not that ConfigMap"
+  has 'name: "kc-ca"' || bad "issuerCA.configMapName: the volume is not that ConfigMap"
 if grep -qE 'ISSUER_CA|ROLE_PREFIX|issuer-ca' "$tmp/vault.yaml"; then bad "the defaults set an issuer CA or a role prefix"; fi
 
 # Each validation refuses a bad setting with its own message.
@@ -149,17 +157,17 @@ must_fail vault "is listed twice" --set consoleApi.wallet.enabled=true,paidtool.
 # minUSD 0 (a number) turns the alert off: it must reach the binary, not fall back to its $1 default.
 for flag in --set --set-string; do # the number 0 and the string "0"
   helm template t "$chart" -f "$chart/ci/vault-values.yaml" --set consoleApi.wallet.enabled=true,paidtool.token=0x00000000000000000000000000000000000000aa "$flag" consoleApi.wallet.minUSD=0 |
-    grep -qF 'AG_CONSOLE_API_WALLET_MIN_USD, value: "0"}' || bad "consoleApi.wallet.minUSD=0 ($flag) does not render AG_CONSOLE_API_WALLET_MIN_USD=0"
+    has -F 'AG_CONSOLE_API_WALLET_MIN_USD, value: "0"}' || bad "consoleApi.wallet.minUSD=0 ($flag) does not render AG_CONSOLE_API_WALLET_MIN_USD=0"
 done
 helm template t "$chart" -f "$chart/ci/vault-values.yaml" --set consoleApi.wallet.enabled=true,paidtool.token=0x00000000000000000000000000000000000000aa,consoleApi.wallet.minGasETH=0,consoleApi.wallet.ttl=10s > "$tmp/wallet0.yaml"
 grep -qF 'AG_CONSOLE_API_WALLET_MIN_GAS_ETH, value: "0"}' "$tmp/wallet0.yaml" || bad "consoleApi.wallet.minGasETH=0 is not rendered"
 grep -qF 'AG_CONSOLE_API_WALLET_TTL, value: "10s"}' "$tmp/wallet0.yaml" || bad "consoleApi.wallet.ttl is not rendered"
 # Left empty (the default), none of the three is set: the binary's defaults apply.
 helm template t "$chart" -f "$chart/ci/vault-values.yaml" --set consoleApi.wallet.enabled=true,paidtool.token=0x00000000000000000000000000000000000000aa |
-  grep -qE 'AG_CONSOLE_API_WALLET_(TTL|MIN_USD|MIN_GAS_ETH)' && bad "empty consoleApi.wallet ttl/minUSD/minGasETH are rendered"
+  has -E 'AG_CONSOLE_API_WALLET_(TTL|MIN_USD|MIN_GAS_ETH)' && bad "empty consoleApi.wallet ttl/minUSD/minGasETH are rendered"
 # Without tenants the wallet is on but no tenant sees it: no AG_CONSOLE_API_WALLET_TENANTS.
 helm template t "$chart" -f "$chart/ci/vault-values.yaml" --set consoleApi.wallet.enabled=true,paidtool.token=0x00000000000000000000000000000000000000aa |
-  grep -q AG_CONSOLE_API_WALLET_TENANTS && bad "consoleApi.wallet.tenants empty still sets AG_CONSOLE_API_WALLET_TENANTS"
+  has AG_CONSOLE_API_WALLET_TENANTS && bad "consoleApi.wallet.tenants empty still sets AG_CONSOLE_API_WALLET_TENANTS"
 # Payments on a chain without the Vault settings: there is no other signer.
 must_fail sim "vault.url is required with payments on anvil" --set payments.network=anvil,paidtool.network=anvil,chain.rpcUrl=http://anvil:8545,networkPolicy.enabled=false
 must_fail sim "gateCred.existingSecret is required" --set networkPolicy.enabled=false,payments.network=base-sepolia,payments.paidtoolTools=null,chain.rpcUrl=http://rpc,vault.url=u,vault.walletId=w,vault.walletAddress=a,vault.tokenUrl=t,vault.clientId=c,vault.audience=q,vault.existingSecret=s
@@ -180,13 +188,13 @@ must_fail vault "gateCred.key must be a plain file name" --set gateCred.key=../k
 # and only with mainnet.allow=true AND network base.
 base() { helm template t "$chart" -f "$chart/ci/base-values.yaml" "$@"; }
 for d in t-agentgate-gateway t-agentgate-paidtool t-agentgate-console-api; do
-  doc "$tmp/base.yaml" Deployment "$d" | grep -qF '{name: AG_ALLOW_MAINNET, value: "1"}' || bad "base: $d lacks AG_ALLOW_MAINNET=1"
-  doc "$tmp/base.yaml" Deployment "$d" | grep -qF 'secretKeyRef: {name: "agentgate-rpc", key: "AG_RPC_URL"}' || bad "base: $d lacks the RPC Secret"
+  doc "$tmp/base.yaml" Deployment "$d" | has -F '{name: AG_ALLOW_MAINNET, value: "1"}' || bad "base: $d lacks AG_ALLOW_MAINNET=1"
+  doc "$tmp/base.yaml" Deployment "$d" | has -F 'secretKeyRef: {name: "agentgate-rpc", key: "AG_RPC_URL"}' || bad "base: $d lacks the RPC Secret"
 done
 [ "$(grep -c AG_ALLOW_MAINNET "$tmp/base.yaml")" -eq 3 ] || bad "base: AG_ALLOW_MAINNET is not set exactly once in each of the three pods"
-doc "$tmp/base.yaml" ConfigMap t-agentgate-config | grep -qF '"max_tx_usd": "0.05"' || bad "base: the cap is not in payments.json"
+doc "$tmp/base.yaml" ConfigMap t-agentgate-config | has -F '"max_tx_usd": "0.05"' || bad "base: the cap is not in payments.json"
 for v in $(grep -o '^AG_VAULT_[A-Z_]*' .env.example | grep -v CRED_TTL) AG_GATE_CRED_KEY_FILE AG_GATE_CRED_KID AG_FACILITATOR_KEY; do
-  envnames "$tmp/base.yaml" | grep -qx "$v" || bad "base: $v is not set"
+  envnames "$tmp/base.yaml" | has -x "$v" || bad "base: $v is not set"
 done
 for mode in sim vault; do
   if grep -q AG_ALLOW_MAINNET "$tmp/$mode.yaml"; then bad "$mode: sets AG_ALLOW_MAINNET"; fi
@@ -224,9 +232,9 @@ tok=0x00000000000000000000000000000000000000aa
 withtok=$(helm template t "$chart" -f "$chart/ci/vault-values.yaml" --set paidtool.token=$tok) || bad "paidtool.token does not render"
 grep -q -- "- --token=$tok" <<<"$withtok" || bad "paidtool.token is not passed as --token"
 # The Gate credential init container runs this chart's own image, not another one.
-grep -A3 'name: gate-cred$' "$tmp/vault.yaml" | grep -q 'image: "agentgate:' || bad "the gate-cred init container does not use the agentgate image"
+grep -A3 'name: gate-cred$' "$tmp/vault.yaml" | has 'image: "agentgate:' || bad "the gate-cred init container does not use the agentgate image"
 d=sha256:$(printf '%064d' 0)
-helm template t "$chart" -f "$chart/ci/sim-values.yaml" --set image.digest=$d | grep -q "image: \"agentgate@$d\"" ||
+helm template t "$chart" -f "$chart/ci/sim-values.yaml" --set image.digest=$d | has "image: \"agentgate@$d\"" ||
   bad "image.digest is not rendered as repository@digest"
 
 [ $fail -eq 0 ] && echo "check-chart: ok"
