@@ -55,6 +55,13 @@ type Extra struct {
 	RequestBody    *string     // only when body storage is on; already redacted
 	ResponseBody   *string
 	Vault          *Vault // set only on a payment signed (or refused) through QuorumVault
+
+	// For the record of a payment pilot; nothing decides by these. nil = not
+	// recorded, never an estimate.
+	VaultMintedAt *time.Time // when the credential for QuorumVault was minted
+	VaultAttempts *int       // tries of the QuorumVault signing call
+	SubmittedAt   *time.Time // the seller's word: when it was about to send the transaction
+	ToolRPCErrors *int       // the seller's word: its failed RPC calls while settling
 }
 
 // Vault is the QuorumVault signing attempt of a payment request (the vault_*
@@ -72,7 +79,20 @@ func nullable(s string) *string {
 	return &s
 }
 
-type Store struct{ pool *pgxpool.Pool }
+type Store struct {
+	pool *pgxpool.Pool
+	// Version of the binary, written on every row; "" is stored as NULL. Set it before use.
+	Version string
+}
+
+// micros cuts a time to Postgres' precision, in UTC; nil stays nil.
+func micros(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	u := t.UTC().Truncate(time.Microsecond)
+	return &u
+}
 
 func NewStore(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
 
@@ -93,13 +113,15 @@ func (s *Store) Write(ctx context.Context, e Event, x Extra) error {
 	_, err := s.pool.Exec(ctx, `INSERT INTO audit_events (request_id, account_id, agent_id, run_id, kind, model, provider,
 		status, cost_source, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, upstream_id,
 		cost_nanos, unrecovered_nanos, unmetered, hold_id, latency_ms, overhead_ms, err, request_body, response_body, at, unmetered_nanos,
-		vault_credential_id, vault_wallet_id, vault_payee, vault_amount, vault_code, vault_field, vault_outcome)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32)`,
+		vault_credential_id, vault_wallet_id, vault_payee, vault_amount, vault_code, vault_field, vault_outcome,
+		vault_minted_at, vault_attempts, submitted_at, tool_rpc_errors, version)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37)`,
 		e.RequestID, e.AccountID, e.AgentID, e.RunID, e.Kind, e.Model, e.Provider, e.Status, e.CostSource,
 		e.Usage.InputTokens, e.Usage.OutputTokens, e.Usage.CacheReadTokens, e.Usage.CacheWriteTokens, e.Usage.UpstreamID,
 		int64(e.Cost), int64(x.Unrecovered), x.Unmetered, x.HoldID, e.LatencyMs, e.OverheadMs, e.Err,
 		x.RequestBody, x.ResponseBody, e.At.UTC().Truncate(time.Microsecond), int64(x.UnmeteredNanos),
-		v.CredentialID, v.WalletID, v.Payee, v.Amount, v.Code, v.Field, v.Outcome)
+		v.CredentialID, v.WalletID, v.Payee, v.Amount, v.Code, v.Field, v.Outcome,
+		micros(x.VaultMintedAt), x.VaultAttempts, micros(x.SubmittedAt), x.ToolRPCErrors, nullable(s.Version))
 	return err
 }
 
@@ -107,13 +129,15 @@ func (s *Store) Write(ctx context.Context, e Event, x Extra) error {
 type Row struct {
 	Event
 	Extra
+	Version string // "" when not recorded
 }
 
 func (s *Store) ByRequest(ctx context.Context, requestID string) ([]Row, error) {
 	rows, err := s.pool.Query(ctx, `SELECT request_id, account_id, agent_id, run_id, kind, model, provider, status, cost_source,
 		input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, upstream_id, cost_nanos, unrecovered_nanos,
 		unmetered, hold_id, latency_ms, overhead_ms, err, request_body, response_body, at, unmetered_nanos,
-		vault_credential_id, vault_wallet_id, vault_payee, vault_amount, vault_code, vault_field, vault_outcome
+		vault_credential_id, vault_wallet_id, vault_payee, vault_amount, vault_code, vault_field, vault_outcome,
+		vault_minted_at, vault_attempts, submitted_at, tool_rpc_errors, version
 		FROM audit_events WHERE request_id=$1 ORDER BY id`, requestID)
 	if err != nil {
 		return nil, err
@@ -122,13 +146,15 @@ func (s *Store) ByRequest(ctx context.Context, requestID string) ([]Row, error) 
 	var out []Row
 	for rows.Next() {
 		var r Row
-		var vc, vw, vp, va, vco, vf, vo *string
+		var vc, vw, vp, va, vco, vf, vo, ver *string
 		if err := rows.Scan(&r.RequestID, &r.AccountID, &r.AgentID, &r.RunID, &r.Kind, &r.Model, &r.Provider, &r.Status, &r.CostSource,
 			&r.Usage.InputTokens, &r.Usage.OutputTokens, &r.Usage.CacheReadTokens, &r.Usage.CacheWriteTokens, &r.Usage.UpstreamID,
 			&r.Cost, &r.Unrecovered, &r.Unmetered, &r.HoldID, &r.LatencyMs, &r.OverheadMs, &r.Err, &r.RequestBody, &r.ResponseBody, &r.At, &r.UnmeteredNanos,
-			&vc, &vw, &vp, &va, &vco, &vf, &vo); err != nil {
+			&vc, &vw, &vp, &va, &vco, &vf, &vo,
+			&r.VaultMintedAt, &r.VaultAttempts, &r.SubmittedAt, &r.ToolRPCErrors, &ver); err != nil {
 			return nil, err
 		}
+		r.Version = deref(ver)
 		if vo != nil {
 			r.Vault = &Vault{CredentialID: deref(vc), WalletID: deref(vw), Payee: deref(vp), Amount: deref(va), Code: deref(vco), Field: deref(vf), Outcome: *vo}
 		}

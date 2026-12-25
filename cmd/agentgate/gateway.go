@@ -179,7 +179,7 @@ func serve(ctx context.Context, args []string, stdout io.Writer) error {
 	led := ledger.New(pool)
 	agentStore := agents.NewStore(pool)
 	agentStore.Log = log
-	srv := &server.Server{Pool: pool, Ledger: led, Audit: audit.NewStore(pool), Providers: pc, Prices: prices,
+	srv := &server.Server{Pool: pool, Ledger: led, Audit: auditStore(pool), Providers: pc, Prices: prices,
 		Keys: config.ProviderKey, Tracer: tracer, Log: log, MaxHold: cfg.MaxHoldNanos,
 		DefaultMaxTokens: cfg.DefaultMaxTokens, StoreBodies: *storeBodies,
 		Agents: agentStore, Approvals: &approval.Queue{Store: approval.NewStore(pool), Ledger: led, Log: log}}
@@ -617,12 +617,19 @@ func reconcileCmd(ctx context.Context, args []string, stdout io.Writer) error {
 			return err
 		}
 	}
-	rep, err := server.Reconcile(ctx, pool, ledger.New(pool), rl, audit.NewStore(pool), agents.NewStore(pool), time.Now())
+	rep, err := server.Reconcile(ctx, pool, ledger.New(pool), rl, auditStore(pool), agents.NewStore(pool), time.Now())
 	if err != nil {
 		return err
 	}
 	fmt.Fprintf(stdout, "reconciled: settled=%d released=%d errors=%d\n", rep.Settled, rep.Released, rep.Errors)
 	return nil
+}
+
+// auditStore writes audit rows that name this binary's version.
+func auditStore(pool *pgxpool.Pool) *audit.Store {
+	s := audit.NewStore(pool)
+	s.Version = version
+	return s
 }
 
 func prices(ctx context.Context, args []string, stdout io.Writer) error {

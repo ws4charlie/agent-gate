@@ -333,6 +333,9 @@ func (c *call) payChallenge(t payTarget) {
 	if at != nil { // one Vault attempt per request: its fields go on the request's own audit row
 		c.ext.Vault = &audit.Vault{CredentialID: at.CredentialID, WalletID: at.WalletID,
 			Payee: at.Payee, Amount: at.Amount, Code: at.Code, Field: at.Field, Outcome: at.Outcome}
+		if !at.MintedAt.IsZero() {
+			c.ext.VaultMintedAt, c.ext.VaultAttempts = &at.MintedAt, &at.Tries
+		}
 	}
 	if err != nil {
 		c.signFailed(hold, at, err)
@@ -354,6 +357,9 @@ func (c *call) payChallenge(t payTarget) {
 	out, _ := io.ReadAll(io.LimitReader(resp.Body, maxMCPBody))
 	var sr x402.SettleResponse
 	hasSettle := x402.DecodeHeader(resp.Header.Get(x402.HeaderResponse), &sr) == nil
+	if hasSettle { // for the record only: nothing below reads them
+		c.ext.SubmittedAt, c.ext.ToolRPCErrors = sr.ToolNotes(c.start, time.Now())
+	}
 
 	// A signature exists, so from here only the chain can say "no" (I11).
 	// The tool's own word that nothing moved (a 402, a revert report, a 5xx) is

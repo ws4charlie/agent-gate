@@ -110,6 +110,9 @@ type SettleResponse struct {
 	Payer       string `json:"payer,omitempty"`
 	Transaction string `json:"transaction"`
 	Network     string `json:"network"`
+	// Extensions is kept as raw JSON so that nothing another seller puts there
+	// can make the response unreadable. See ToolNotes.
+	Extensions json.RawMessage `json:"extensions,omitempty"`
 }
 
 // Error reasons from spec section 9 that this implementation returns.

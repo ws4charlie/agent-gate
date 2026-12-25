@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/big"
 	"net/http"
 	"net/url"
@@ -60,6 +61,16 @@ type AuthReader interface {
 	AuthorizationUsed(ctx context.Context, token, who common.Address, nonce [32]byte) (bool, error)
 }
 
+// SafeAuthReader answers the same question at the chain's safe block, with that
+// block's time. EthChain is one.
+type SafeAuthReader interface {
+	AuthorizationAtSafe(ctx context.Context, token, who common.Address, nonce [32]byte) (used bool, blockTime uint64, err error)
+}
+
+// ErrNoSafeBlock: the chain could not be read at its safe block, so an unused
+// authorization cannot be declared dead.
+var ErrNoSafeBlock = errors.New("x402: the chain's safe block cannot be read; the hold is kept")
+
 // ErrWindowOpen: the authorization has not executed, but it still could.
 var ErrWindowOpen = errors.New("x402: authorization unused but its window is still open")
 
@@ -69,9 +80,19 @@ var ErrWindowOpen = errors.New("x402: authorization unused but its window is sti
 //	used on chain            -> found: charge the authorized value
 //	unused, window still open -> error: the hold stays active, the next pass asks again
 //	unused, window closed     -> not found: it can never execute, so release
+//
+// "Window closed" is the wall clock and, on a public chain (Safe), the chain
+// itself: its safe block must be later than validBefore and still show the
+// authorization unused. The clock alone is not enough there: a node that lags
+// answers "unused" about a time before the payment landed, and the release
+// would hand back money that is then spent. In doubt the hold is kept.
 type AuthLookup struct {
 	Chain AuthReader
-	Now   func() time.Time
+	// Safe is required for an authorization on Base or Base Sepolia: without
+	// it none of those is ever released. nil on the simulated chain and anvil.
+	Safe SafeAuthReader
+	Now  func() time.Time
+	Log  *slog.Logger // default slog.Default()
 	// Margin is added to validBefore before declaring the window closed, to
 	// cover a transaction already in flight and clock skew between us and the chain.
 	Margin time.Duration
@@ -100,15 +121,7 @@ func (l *AuthLookup) Lookup(ctx context.Context, _, ref string) (ledger.Usage, b
 		return ledger.Usage{}, false, err
 	}
 	if used {
-		v, ok := new(big.Int).SetString(r.Value, 10)
-		if !ok {
-			return ledger.Usage{}, false, errors.New("x402: bad value in ref")
-		}
-		n, ok := NanosFromAtomic(v)
-		if !ok {
-			return ledger.Usage{}, false, errors.New("x402: value out of range")
-		}
-		return ledger.Usage{Cost: n, Source: "chain"}, true, nil
+		return r.charge()
 	}
 	now, margin := time.Now(), l.Margin
 	if l.Now != nil {
@@ -120,7 +133,49 @@ func (l *AuthLookup) Lookup(ctx context.Context, _, ref string) (ledger.Usage, b
 	if now.Unix() < r.ValidBefore+int64(margin.Seconds()) {
 		return ledger.Usage{}, false, ErrWindowOpen
 	}
+	if l.Safe == nil && r.Chain != NetworkBase && r.Chain != NetworkBaseSepolia {
+		return ledger.Usage{}, false, nil
+	}
+	return l.atSafe(ctx, r)
+}
+
+// atSafe decides at the safe block about an authorization that is unused at
+// the latest one and whose window has closed by the wall clock.
+func (l *AuthLookup) atSafe(ctx context.Context, r AuthRef) (ledger.Usage, bool, error) {
+	err := errors.New("no reader for the safe block")
+	var used bool
+	var blockTime uint64
+	if l.Safe != nil {
+		used, blockTime, err = l.Safe.AuthorizationAtSafe(ctx, r.Token, r.From, r.Nonce)
+	}
+	if err != nil {
+		log := l.Log
+		if log == nil {
+			log = slog.Default()
+		}
+		log.Warn("payment hold kept: the chain's safe block cannot be read", "chain", r.Chain, "nonce", r.Nonce.Hex(), "err", err)
+		return ledger.Usage{}, false, fmt.Errorf("%w: %w", ErrNoSafeBlock, err)
+	}
+	if used { // the node asked for the latest block was behind
+		return r.charge()
+	}
+	if r.ValidBefore >= 0 && blockTime <= uint64(r.ValidBefore) {
+		return ledger.Usage{}, false, fmt.Errorf("%w: the safe block is not past validBefore", ErrWindowOpen)
+	}
 	return ledger.Usage{}, false, nil
+}
+
+// charge is the answer for an authorization that was used: its whole value.
+func (r AuthRef) charge() (ledger.Usage, bool, error) {
+	v, ok := new(big.Int).SetString(r.Value, 10)
+	if !ok {
+		return ledger.Usage{}, false, errors.New("x402: bad value in ref")
+	}
+	n, ok := NanosFromAtomic(v)
+	if !ok {
+		return ledger.Usage{}, false, errors.New("x402: value out of range")
+	}
+	return ledger.Usage{Cost: n, Source: "chain"}, true, nil
 }
 
 // RemoteChain answers AuthorizationUsed over HTTP from a paid-tool process.
