@@ -258,7 +258,17 @@ func paymentsLookup(ctx context.Context, f PaymentsFile) (ledger.UsageLookup, er
 	if err != nil {
 		return nil, err
 	}
-	return &x402.AuthLookup{Chain: r}, nil
+	return authLookup(f, r), nil
+}
+
+// authLookup asks a public chain's safe block before it releases an unused
+// authorization. The simulated chain and anvil have one node and no reorganisations.
+func authLookup(f PaymentsFile, r x402.AuthReader) *x402.AuthLookup {
+	l := &x402.AuthLookup{Chain: r}
+	if f.Network == "base-sepolia" || f.Network == x402.NameBase {
+		l.Safe, _ = r.(x402.SafeAuthReader) // without one the lookup never releases
+	}
+	return l
 }
 
 // startPayments builds the gateway's signer and the reconciler's view of the
@@ -285,7 +295,7 @@ func startPayments(ctx context.Context, f PaymentsFile) (*server.Payments, ledge
 	if want := pay.Wallet.Network(); want != "eip155:"+strconv.FormatUint(readerID, 10) {
 		return nil, nil, fmt.Errorf("payments config: the signer is on %s, but the reconciler's node reports chain id %d: refusing to start", want, readerID)
 	}
-	return pay, &x402.AuthLookup{Chain: r}, nil
+	return pay, authLookup(f, r), nil
 }
 
 // chainReader is the read-only view of the chain: the simulated one over HTTP,

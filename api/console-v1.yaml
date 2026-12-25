@@ -748,7 +748,11 @@ components:
           description: >-
             The Gate credential of the QuorumVault attempt recorded on this payment's own audit row; link it to /vault/signatures/{credential_id}.
             null when Vault was not asked (bank rail, refusal before signing, a payment from before the id was recorded) or when no id was recorded.
-        tx_hash: {type: string}
+        tx_hash:
+          type: string
+          description: >-
+            x402: the transaction the paid tool named, "" when it named none. It is no proof of payment: a pending payment can name
+            a transaction that failed on chain. Read outcome for that. "" on the bank rail.
         bank_ref: {type: string}
         network:
           type: [string, "null"]

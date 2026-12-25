@@ -63,6 +63,10 @@ type Attempt struct {
 	Outcome      string
 	Code, Field  string // Vault's refusal code and field
 	Config       bool   // the failure points at configuration, not at this payment
+	// MintedAt is the wall clock right after the credential was minted; zero
+	// when none was, and then Vault was not asked either.
+	MintedAt time.Time
+	Tries    int // of the one signing call (vaultsign.Request.Attempts)
 }
 
 // ErrWindowTooShort: the paid tool's maxTimeoutSeconds leaves too little time
@@ -254,11 +258,12 @@ func (v *VaultSigner) SignFor(ctx context.Context, p *Pending, d Decision) (x402
 	if err != nil {
 		return zero, at, fmt.Errorf("wallet: minting the gate credential: %w", err)
 	}
+	at.MintedAt = time.Now() // not v.now: a record of when it happened, not an input
 	at.CredentialID = signed.CredentialID
 	sctx, cancel := context.WithDeadline(ctx, time.Unix(signed.ExpiresAt, 0))
 	defer cancel()
 	v.attempts.Add(1)
-	sig, err := v.cfg.Client.Sign(sctx, vaultsign.Request{Domain: p.dom, Auth: p.auth, Credential: signed.JSON, CredentialID: signed.CredentialID})
+	sig, err := v.cfg.Client.Sign(sctx, vaultsign.Request{Domain: p.dom, Auth: p.auth, Credential: signed.JSON, CredentialID: signed.CredentialID, Attempts: &at.Tries})
 	if err != nil {
 		classify(at, err)
 		return zero, at, err

@@ -16,6 +16,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/rpc"
 )
 
 //go:embed testdata/MockUSDC.abi.json
@@ -56,6 +57,8 @@ type Chain interface {
 	AuthorizationUsed(ctx context.Context, token, who common.Address, nonce [32]byte) (bool, error)
 	// Settle simulates, then submits transferWithAuthorization and waits for the receipt.
 	// The facilitator (gas payer) is the chain's own key, not the payer's.
+	// With ErrReverted, the hash is that of the transaction that was mined and
+	// failed, or zero when none was.
 	Settle(ctx context.Context, token common.Address, a Auth, sig []byte) (common.Hash, error)
 }
 
@@ -92,11 +95,16 @@ type EthChain struct {
 func (c *EthChain) ChainID(ctx context.Context) (*big.Int, error) { return c.Client.ChainID(ctx) }
 
 func (c *EthChain) call(ctx context.Context, token common.Address, method string, args ...any) ([]any, error) {
+	return c.callAt(ctx, nil, token, method, args...)
+}
+
+// callAt is call at a block; nil is the latest.
+func (c *EthChain) callAt(ctx context.Context, block *big.Int, token common.Address, method string, args ...any) ([]any, error) {
 	data, err := tokenABI.Pack(method, args...)
 	if err != nil {
 		return nil, err
 	}
-	out, err := c.Client.CallContract(ctx, ethereum.CallMsg{To: &token, Data: data}, nil)
+	out, err := c.Client.CallContract(ctx, ethereum.CallMsg{To: &token, Data: data}, block)
 	if err != nil {
 		return nil, err
 	}
@@ -119,6 +127,24 @@ func (c *EthChain) AuthorizationUsed(ctx context.Context, token, who common.Addr
 	return r[0].(bool), nil
 }
 
+// AuthorizationAtSafe reads the authorization at the node's `safe` block: one
+// already derived from data on L1, which a reorganisation of the newest blocks
+// does not touch. The state is read at the number of the block whose time is
+// returned, not at the tag a second time: two nodes behind one address may
+// disagree on which block is safe. A node that does not serve the tag, or not
+// that block, gives an error.
+func (c *EthChain) AuthorizationAtSafe(ctx context.Context, token, who common.Address, nonce [32]byte) (used bool, blockTime uint64, err error) {
+	h, err := c.Client.HeaderByNumber(ctx, big.NewInt(int64(rpc.SafeBlockNumber)))
+	if err != nil {
+		return false, 0, fmt.Errorf("safe block: %w", err)
+	}
+	r, err := c.callAt(ctx, h.Number, token, "authorizationState", who, nonce)
+	if err != nil {
+		return false, 0, fmt.Errorf("authorization at the safe block: %w", err)
+	}
+	return r[0].(bool), h.Time, nil
+}
+
 func (c *EthChain) Settle(ctx context.Context, token common.Address, a Auth, sig []byte) (common.Hash, error) {
 	if len(sig) != 65 {
 		return common.Hash{}, errors.New("bad signature length")
@@ -137,21 +163,26 @@ func (c *EthChain) Settle(ctx context.Context, token common.Address, a Auth, sig
 		c.BeforeSend()
 	}
 	me := crypto.PubkeyToAddress(c.Facilitator.PublicKey)
+	notes := notesFrom(ctx)
+	notes.ran = true
 	// Simulate first (spec verify step 5): a revert here costs no gas and broadcasts nothing.
 	if _, err := c.Client.CallContract(ctx, ethereum.CallMsg{From: me, To: &token, Data: data}, nil); err != nil {
-		return common.Hash{}, fmt.Errorf("%w: %v", ErrReverted, err)
+		return common.Hash{}, fmt.Errorf("%w: %v", ErrReverted, notes.rpc(err))
 	}
 	tx, err := c.build(ctx, me, token, data)
 	if err != nil {
 		return common.Hash{}, err
 	}
+	notes.submitted = time.Now()
 	if err := c.Client.SendTransaction(ctx, tx); err != nil {
+		_ = notes.rpc(err)
 		// A send error does not prove the node never got the transaction (a
 		// timeout can lose only the reply). Only the node's standard rejection
 		// messages are definite; anything else is "pending" so the caller keeps
-		// the hold and asks the chain later. The hash is the signed tx's own.
+		// the hold and asks the chain later. The hash is the signed tx's own;
+		// a rejected one is on no chain, so it is not reported.
 		if rejectedBySend(err) {
-			return tx.Hash(), fmt.Errorf("%w: send rejected: %v", ErrReverted, err)
+			return common.Hash{}, fmt.Errorf("%w: send rejected: %v", ErrReverted, err)
 		}
 		return tx.Hash(), &PendingError{Tx: tx.Hash(), Err: err}
 	}
@@ -174,17 +205,18 @@ func (c *EthChain) build(ctx context.Context, from, to common.Address, data []by
 
 // buildTo is build with a nil-able recipient: nil is a contract deployment.
 func (c *EthChain) buildTo(ctx context.Context, from common.Address, to *common.Address, data []byte) (*types.Transaction, error) {
+	notes := notesFrom(ctx)
 	nonce, err := c.Client.PendingNonceAt(ctx, from)
 	if err != nil {
-		return nil, err
+		return nil, notes.rpc(err)
 	}
 	tip, err := c.Client.SuggestGasTipCap(ctx)
 	if err != nil {
-		return nil, err
+		return nil, notes.rpc(err)
 	}
 	head, err := c.Client.HeaderByNumber(ctx, nil)
 	if err != nil {
-		return nil, err
+		return nil, notes.rpc(err)
 	}
 	base := head.BaseFee
 	if base == nil {
@@ -192,11 +224,11 @@ func (c *EthChain) buildTo(ctx context.Context, from common.Address, to *common.
 	}
 	gas, err := c.Client.EstimateGas(ctx, ethereum.CallMsg{From: from, To: to, Data: data})
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrReverted, err)
+		return nil, fmt.Errorf("%w: %v", ErrReverted, notes.rpc(err))
 	}
 	chainID, err := c.Client.ChainID(ctx)
 	if err != nil {
-		return nil, err
+		return nil, notes.rpc(err)
 	}
 	tx := types.NewTx(&types.DynamicFeeTx{ChainID: chainID, Nonce: nonce, GasTipCap: tip,
 		GasFeeCap: new(big.Int).Add(new(big.Int).Mul(base, big.NewInt(2)), tip), Gas: gas + gas/5, To: to, Data: data})
@@ -216,7 +248,7 @@ func (c *EthChain) wait(ctx context.Context, h common.Hash) (*types.Receipt, err
 			return rc, nil
 		}
 		if !errors.Is(err, ethereum.NotFound) {
-			return nil, err
+			return nil, notesFrom(ctx).rpc(err)
 		}
 		select {
 		case <-ctx.Done():

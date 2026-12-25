@@ -212,8 +212,9 @@ func (v *Verifier) Protect(amount *big.Int, desc string, next http.Handler) http
 			copyResp(w, rec)
 			return
 		}
-		tx, err := v.Chain.Settle(r.Context(), v.Token, a, sig)
-		sr := SettleResponse{Network: v.Network, Payer: a.From.Hex(), Transaction: tx.Hex()}
+		sctx, notes := withSettleNotes(r.Context())
+		tx, err := v.Chain.Settle(sctx, v.Token, a, sig)
+		sr := SettleResponse{Network: v.Network, Payer: a.From.Hex(), Transaction: tx.Hex(), Extensions: notes.extensions()}
 		var pend *PendingError
 		switch {
 		case err == nil:
@@ -223,7 +224,12 @@ func (v *Verifier) Protect(amount *big.Int, desc string, next http.Handler) http
 			sr.ErrorReason = ReasonPending
 			ok = true // may have moved money: never allow a second submission of this nonce
 		case errors.Is(err, ErrReverted):
-			sr.ErrorReason, sr.Transaction = ReasonTxState, ""
+			// A transaction that was mined and failed cost gas: name it, so the
+			// gas can be found. A revert found before sending has none to name.
+			sr.ErrorReason = ReasonTxState
+			if tx == (common.Hash{}) {
+				sr.Transaction = ""
+			}
 		default:
 			sr.ErrorReason, sr.Transaction = ReasonSettleError, ""
 		}

@@ -41,6 +41,8 @@ Once signed, the tool can cash the check until the signature expires. It might r
 
 Charging and releasing are ledger entries, so nothing is sent back on the blockchain. A tool gains nothing by claiming a payment it didn't collect, and the reconciliation report would show it if one did.
 
+On Base and Base Sepolia the gateway's clock is not enough to say the signature has expired: a node that lags would report "not moved" about a time before the money left. So a hold is released only when the chain's own `safe` block (one already anchored on L1) is later than the expiry and still shows the payment unused. If the node doesn't serve that block, the hold stays and the log says so.
+
 The cost is that a failed payment takes a few minutes to come back. We accept that, because the alternative is giving back money that has already left.
 
 ## LiteScraper, the demo seller

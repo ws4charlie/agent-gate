@@ -75,6 +75,9 @@ type Request struct {
 	Auth         x402.Auth
 	Credential   json.RawMessage // the minted credential, a JSON object with sig
 	CredentialID string          // must equal the credential's credential_id
+	// Attempts, when set, receives how many times the call was tried, also when
+	// Sign fails. A try that failed before reaching Vault (token, TLS) counts.
+	Attempts *int
 }
 
 // Signature is r‖s‖v with v 27 or 28, verified to recover to Auth.From.
@@ -300,7 +303,12 @@ func (k *call) redact(s string) string {
 func (c *Client) Sign(ctx context.Context, r Request) (sig Signature, err error) {
 	start := time.Now()
 	k := &call{credID: r.CredentialID}
-	defer func() { c.logCall(k, start, err) }()
+	defer func() {
+		if r.Attempts != nil {
+			*r.Attempts = k.attempts
+		}
+		c.logCall(k, start, err)
+	}()
 
 	body, expires, err := c.buildBody(r, k)
 	if err != nil {
